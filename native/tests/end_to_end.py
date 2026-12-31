@@ -409,6 +409,33 @@ def missing():
     print('started without a stick: says so, works once it is plugged in')
 
 
+def slow_port():
+    """Plugged in at USB 2 speed, at the start and later: the page is told that this is the reason."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'fault')
+        def set_fault(word):
+            with open(path, 'w') as f: f.write(word)
+        set_fault('slow')
+        b = Bridge('--lib', mock, env={'MOCK_FAULT': path})
+        b.wait_for('USB 2 speed')
+        page = Page(b.port)
+        page.send(cmd='sweep', startMHz=5600, stopMHz=6000)
+        for again in (True, False):
+            m = page.receive()
+            while isinstance(m, bytes) or 'unplugged' in m['message']: m = page.receive()
+            assert m['message'].startswith('The stick is running at USB 2 speed') and 'another USB 3 port; then this goes on by itself.' in m['message'], m
+            set_fault('gone')
+            time.sleep(1)
+            set_fault('ok')
+            assert isinstance(page.receive(), bytes) and len([m for m in page.collect(1) if isinstance(m, bytes)]) > 300
+            if again:
+                set_fault('gone')
+                time.sleep(1.5)
+                set_fault('slow')
+        b.stop()
+    print('stick at USB 2 speed: the page is told why, works after a proper replug')
+
+
 def folder_with_page(folder):
     with open(os.path.join(folder, 'index.html'), 'w') as f: f.write('<p>page')
     return folder
@@ -417,7 +444,7 @@ def folder_with_page(folder):
 tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files,
          lambda: narrow(80, 5815), lambda: narrow(80, 5830), lambda: narrow(40, 5815), lambda: narrow(80, 5800)]
 if mock:
-    tests += [stalls, lambda: stalls('--scheduler', 'host'), lambda: stalls('--rate', '80'), lambda: stalls(dies=True), missing, lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
+    tests += [slow_port, stalls, lambda: stalls('--scheduler', 'host'), lambda: stalls('--rate', '80'), lambda: stalls(dies=True), missing, lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
               lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
               lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),

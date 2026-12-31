@@ -341,8 +341,15 @@ impl Session {
                         self.set_mode(Mode::Idle);
                         continue;
                     }
-                    let advice = if self.stick.is_unplugged() { "Plug it in" } else { "Unplug the stick and plug it in" };
-                    let error = Error { text: format!("{error}. {advice} again; then this goes on by itself."), ..error };
+                    let advice = match self.stick.slow_port() {
+                        _ if self.stick.is_unplugged() => format!("{error}. Plug it in again"),
+                        Some(advice) => {
+                            log!("{error}");
+                            advice.into()
+                        }
+                        None => format!("{error}. Unplug the stick and plug it in again"),
+                    };
+                    let error = Error { text: format!("{advice}; then this goes on by itself."), ..error };
                     log!("{error}");
                     self.send_error(&error);
                     if !self.stick.wait_for_replug(|| self.wanted(generation)) && self.wanted(generation) {

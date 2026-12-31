@@ -308,6 +308,14 @@ impl Stick {
         self.failed() || control.silent || control.reader.is_none()
     }
 
+    /// Why a stick that is down doesn't start, if it is the USB connection.
+    pub fn slow_port(&self) -> Option<&'static str> {
+        self.driver.too_slow().then_some(
+            "The stick is running at USB 2 speed, which is too slow. Unplug it and plug it in again quickly and fully, \
+             or use another USB 3 port",
+        )
+    }
+
     pub fn is_unplugged(&self) -> bool {
         self.driver.present() == Some(false)
     }

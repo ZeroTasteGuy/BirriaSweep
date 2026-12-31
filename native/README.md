@@ -53,6 +53,8 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
 - **Repeated stops:** when a busy computer makes the stream stop a fourth time within a minute, the
   bridge closes the stick, waits 20 s and opens it again by itself. If it stops again it waits up to
   60 s, five times at most in 15 minutes. It asks for a replug only if the stick doesn't open.
+- **Stick at USB 2 speed:** the driver refuses it. The bridge reads the speed from libusb and tells the
+  page that this is the reason.
 - **Hung or unplugged stick:** after two failed starts the bridge leaves the stick alone and tells the
   page to plug it in again. It then carries on with the same view by itself.
 - **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,

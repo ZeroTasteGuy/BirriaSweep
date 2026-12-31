@@ -216,10 +216,10 @@ fn run(mut args: Args) -> Result<(), Error> {
     }
     let (stick, problem) = Stick::open(driver, rate, args.rest_s);
     if let Some(e) = problem {
-        let text = format!(
-            "Could not open the stick: {e}\nCheck: stick in a USB 3 port, libusbK driver installed (docs/INSTALL.md), \
-             no other program using it."
+        let check = stick.slow_port().unwrap_or(
+            "Check: stick in a USB 3 port, libusbK driver installed (docs/INSTALL.md), no other program using it",
         );
+        let text = format!("Could not open the stick: {e}\n{check}.");
         if tool || sys::stopping() {
             let _ = stick.close();
             return Err(error(text));

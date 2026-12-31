@@ -48,6 +48,11 @@ pub trait Driver: Send + Sync {
     fn present(&self) -> Option<bool> {
         None
     }
+    /// Whether the stick is connected at less than USB 3 speed, which the driver refuses with the
+    /// same code as a wrong chip. False if that can't be told. Sends nothing to the stick.
+    fn too_slow(&self) -> bool {
+        false
+    }
     /// Whether the stick can step through a frequency list by itself.
     fn can_sweep(&self) -> bool;
     fn sweep_start(&self, hz: &[u64], samples: u32, settle: u32, ring: &'static Ring) -> Result<()>;
@@ -72,6 +77,55 @@ struct StreamStats {
     reset_error: c_int,
 }
 
+/// What it takes to look up the speed of a USB device in libusb.
+struct UsbList {
+    init: unsafe extern "system" fn(*mut *mut c_void) -> c_int,
+    exit: unsafe extern "system" fn(*mut c_void),
+    get_list: unsafe extern "system" fn(*mut c_void, *mut *mut *mut c_void) -> isize,
+    free_list: unsafe extern "system" fn(*mut *mut c_void, c_int),
+    descriptor: unsafe extern "system" fn(*mut c_void, *mut [u16; 9]) -> c_int,
+    speed: unsafe extern "system" fn(*mut c_void) -> c_int,
+}
+
+impl UsbList {
+    unsafe fn load(lib: &Library) -> Option<Self> {
+        Some(UsbList {
+            init: *lib.get(b"libusb_init\0").ok()?,
+            exit: *lib.get(b"libusb_exit\0").ok()?,
+            get_list: *lib.get(b"libusb_get_device_list\0").ok()?,
+            free_list: *lib.get(b"libusb_free_device_list\0").ok()?,
+            descriptor: *lib.get(b"libusb_get_device_descriptor\0").ok()?,
+            speed: *lib.get(b"libusb_get_device_speed\0").ok()?,
+        })
+    }
+
+    /// libusb's speed code of the first MT7921AU: 3 is USB 2, 4 and more USB 3, 0 unknown.
+    fn stick_speed(&self) -> Option<c_int> {
+        const STICK: [u16; 2] = [0x0e8d, 0x7961];
+        let (mut context, mut list, mut found) = (std::ptr::null_mut(), std::ptr::null_mut(), None);
+        // SAFETY: the documented order of calls, in a context of its own; the list is only read
+        // while it is held, and the descriptor is the 18 bytes of the USB standard.
+        unsafe {
+            if (self.init)(&mut context) != 0 {
+                return None;
+            }
+            let count = (self.get_list)(context, &mut list);
+            for i in 0..count.max(0) {
+                let (device, mut descriptor) = (*list.offset(i), [0u16; 9]);
+                if (self.descriptor)(device, &mut descriptor) == 0 && descriptor[4..6].iter().map(|v| u16::from_le(*v)).eq(STICK) {
+                    found = Some((self.speed)(device));
+                    break;
+                }
+            }
+            if count >= 0 {
+                (self.free_list)(list, 1);
+            }
+            (self.exit)(context);
+        }
+        found
+    }
+}
+
 /// Function pointers from the library; `_library` keeps them valid.
 struct Api {
     open_ex: unsafe extern "C" fn(*mut Dev, u32, u32) -> c_int,
@@ -87,6 +141,7 @@ struct Api {
     get_device_count: Option<unsafe extern "C" fn() -> c_int>,
     strerror: unsafe extern "C" fn(c_int) -> *const c_char,
     sweep: Option<(SweepStart, unsafe extern "C" fn(Dev) -> c_int)>,
+    usb: Option<UsbList>,
     _library: Library,
     _libusb: Option<Library>,
 }
@@ -135,7 +190,10 @@ impl Native {
                 (Ok(start), Ok(stop)) => Some((*start, *stop)),
                 _ => None,
             };
+            // Elsewhere libusb is found through the driver library, which depends on it.
+            let usb = UsbList::load(libusb.as_ref().unwrap_or(&lib));
             let api = Api {
+                usb,
                 open_ex: symbol!("open_ex"),
                 close: symbol!("close"),
                 set_center_freq: symbol!("set_center_freq"),
@@ -283,6 +341,10 @@ impl Driver for Native {
     fn present(&self) -> Option<bool> {
         // SAFETY: only lists the USB devices, without talking to them.
         self.api.get_device_count.map(|count| unsafe { count() } != 0)
+    }
+
+    fn too_slow(&self) -> bool {
+        self.api.usb.as_ref().and_then(UsbList::stick_speed).is_some_and(|speed| (1..4).contains(&speed))
     }
 
     fn can_sweep(&self) -> bool {
