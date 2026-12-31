@@ -93,7 +93,9 @@ The bridge answers with binary messages:
   in Hz, then float32 dB values, one per bin.
 
 Errors arrive as `{"type":"error","message":…}`. The [native bridge](../native/README.md) also
-sends `{"type":"rate","sweepsPerSecond":…,"rowsPerSecond":…}` once a second.
+sends `{"type":"rate","sweepsPerSecond":…,"rowsPerSecond":…}` once a second, and
+five times a second how far the raw samples fill the stick's range, for the page's auto gain:
+`{"type":"level","peakDbfs":…,"rmsDbfs":…,"clippedFraction":…,"samples":…,"ms":…}`.
 
 ### Sweep processing
 

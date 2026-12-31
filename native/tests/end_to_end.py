@@ -18,7 +18,7 @@ class Page:
         self.s = socket.create_connection(('127.0.0.1', port), 5)
         self.s.sendall(f'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nOrigin: {origin}\r\n'
                        f'Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n'.encode())
-        self.f, self.rates = self.s.makefile('rb'), []
+        self.f, self.rates, self.levels = self.s.makefile('rb'), [], []
         self.status = self.f.readline().split()[1]
         while self.f.readline() not in (b'\r\n', b''):
             pass
@@ -37,9 +37,9 @@ class Page:
         if b0 & 15 != 1:
             return data
         message = json.loads(data)
-        if message['type'] != 'rate':
+        if message['type'] not in ('rate', 'level'):
             return message
-        self.rates.append(message)
+        (self.rates if message['type'] == 'rate' else self.levels).append(message)
         return self.receive()
 
     def collect(self, seconds):
@@ -107,10 +107,14 @@ def fake_stick(scheduler):
     page.send(cmd='gain', lna=1, lpf=4, digital=0)   # while it sweeps
     check_rows(page.collect(0.5), 5600, 6000, 12, scheduler)
     assert page.rates and abs(page.rates[-1]['sweepsPerSecond'] - (58 if scheduler == 'host' else 101)) < 10, page.rates
+    # Two gains, and levels to go with them: the fake stick's LNA step is 8 dB.
+    before, after = page.levels[-6], page.levels[-1]
+    assert 12 <= len(page.levels) <= 19 and 7 < before['rmsDbfs'] - after['rmsDbfs'] < 9, page.levels
+    assert after['clippedFraction'] == 0 and -5 < after['peakDbfs'] < -1, after
     clean = 0
     for r in rows[200:]:
         v = sorted(levels(r))
-        clean += v[len(v) // 2] < -100              # one garbage sample block would lift this by 30 dB
+        clean += v[len(v) // 2] < -92               # LNA 2; one garbage sample block would lift this by 30 dB
     assert clean > 0.98 * len(rows[200:]), (clean, len(rows))
     tone = [r for r in rows[200:] if struct.unpack_from('<Q', r)[0] == 5_810_000_000 - 35_000_000]
     peak = max(range(1792), key=lambda i: levels(tone[-1])[i])

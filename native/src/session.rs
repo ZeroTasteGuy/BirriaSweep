@@ -10,6 +10,7 @@
 //!   delivers finished steps; this only processes them.
 
 use crate::driver::{bad_request, Error, Gain, Result};
+use crate::level::Meter;
 use crate::log::log;
 use crate::dsp::{Detector, Dsp, Plan, DC_GUARD_HZ, FEWEST_STEPS, SETTLED};
 use crate::ring::{Iq, Wait};
@@ -190,6 +191,7 @@ pub struct Session {
     /// The processing thread waited in vain for samples.
     fault: Mutex<bool>,
     stats: Mutex<Stats>,
+    meter: Mutex<Meter>,
     /// Our stick-timed sweep (see Stick::sweep_start).
     sweep_number: AtomicU64,
     ended: AtomicBool,
@@ -211,6 +213,7 @@ impl Session {
             pacer: Mutex::new(pacer),
             fault: Mutex::new(false),
             stats: Mutex::default(),
+            meter: Mutex::default(),
             sweep_number: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             gain: Mutex::new(None),
@@ -370,6 +373,7 @@ impl Session {
     fn start_over(&self) {
         lock(&self.dsp).new_sweep();
         *lock(&self.pacer) = Pacer::new(self.config.max_sweeps);
+        *lock(&self.meter) = Meter::default();
         *lock(&self.stats) = Stats { begun: now_ns(), since: now_ns(), ..Default::default() };
         *lock(&self.fault) = false;
     }
@@ -467,6 +471,9 @@ impl Session {
         if let Some(rate) = rate.filter(|_| !sweep.calibration) {
             let _ = self.sink.text(&rate);
         }
+        if !sweep.calibration {
+            self.measure_level(iq);
+        }
         let learn = sweep.count >= FEWEST_STEPS;
         let mut dsp = lock(&self.dsp);
         if let Some(row) = dsp.sweep_row(&sweep.plan, iq, centre, shift, learn, send) {
@@ -474,6 +481,14 @@ impl Session {
         }
         drop(dsp);
         self.worked(begun);
+    }
+
+    /// Tell the page a few times a second how far the samples fill the stick's range.
+    fn measure_level(&self, iq: &[Iq]) {
+        let message = lock(&self.meter).add(iq, now_ns());
+        if let Some(message) = message {
+            let _ = self.sink.text(&message);
+        }
     }
 
     fn worked(&self, begun: i64) {
@@ -610,6 +625,7 @@ impl Session {
                 let mut dsp = lock(&self.dsp);
                 let _ = self.sink.binary(dsp.watch_row(plan, &iq, centre, shift, self.config.watch_detector));
                 drop(dsp);
+                self.measure_level(&iq);
                 worked += now_ns() - begun;
                 rows += 1;
                 since_told += 1;
@@ -663,6 +679,7 @@ impl Session {
                 _ => continue,
             }
             let _ = self.sink.binary(lock(&self.dsp).live(&iq, rate, centre, side, offset));
+            self.measure_level(&iq);
             side = -side;
             std::thread::sleep(Duration::from_micros(16_667));
         }

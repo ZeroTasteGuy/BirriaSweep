@@ -10,7 +10,7 @@ use crate::ring::{Iq, Ring};
 use crate::sys::{now_ns, sleep_until};
 use rustfft::{num_complex::Complex32, FftPlanner};
 use std::f64::consts::TAU;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 const TONES: [f64; 3] = [5_695e6, 5_806e6, 5_917e6];
@@ -30,6 +30,8 @@ pub struct Fake {
     pub overrun_after_ms: Option<u32>,
     pub stick_sweep: bool,
     noise: Vec<Complex32>,
+    /// The gain as a factor (f32 bits), 1 at the default codes.
+    scale: AtomicU32,
     state: Mutex<State>,
     cancel: AtomicBool,
 }
@@ -49,6 +51,7 @@ impl Fake {
             overrun_after_ms,
             stick_sweep,
             noise: noise(rate),
+            scale: AtomicU32::new(1f32.to_bits()),
             state: Mutex::default(),
             cancel: AtomicBool::new(false),
         }
@@ -76,8 +79,10 @@ impl Fake {
                 }
             }
         }
+        let scale = f32::from_bits(self.scale.load(Ordering::Relaxed));
+        let clipped = |v: f32| (v * scale).clamp(-8192.0, 8191.0) as i16;
         for (o, s) in out.iter_mut().zip(x) {
-            *o = [s.re as i16, s.im as i16];
+            *o = [clipped(s.re), clipped(s.im)];
         }
     }
 
@@ -86,6 +91,13 @@ impl Fake {
         for (o, s) in out.iter_mut().zip(&self.noise[at..]) {
             *o = [(s.re * GARBAGE / 20.0) as i16, (s.im * GARBAGE / 20.0) as i16];
         }
+    }
+
+    fn refuse_while_sweeping(&self) -> Result<()> {
+        if self.state.lock().unwrap().sweep.is_some() {
+            return Err(error("fake: busy sweeping"));
+        }
+        Ok(())
     }
 
     /// The stick steps through its list; only good samples are delivered.
@@ -110,6 +122,12 @@ impl Fake {
         *index += 1;
         true
     }
+}
+
+/// Made-up steps: nobody has published what the real codes do in dB.
+fn gain_factor([lna, filter, digital]: Gain) -> f32 {
+    let db = 8.0 * (lna as f32 - 1.0) + 2.5 * (filter as f32 - 4.0) + digital as f32;
+    10f32.powf(db / 20.0)
 }
 
 /// Gaussian noise at 20 per component with the stick's DC notch and sagging filter edges.
@@ -140,7 +158,8 @@ fn noise(rate: u32) -> Vec<Complex32> {
 }
 
 impl Driver for Fake {
-    fn open(&self, center: u64, _: Gain) -> Result<()> {
+    fn open(&self, center: u64, gain: Gain) -> Result<()> {
+        self.scale.store(gain_factor(gain).to_bits(), Ordering::Relaxed);
         *self.state.lock().unwrap() = State { tunes: vec![(0, 0, center as f64)], sweep: None };
         self.cancel.store(false, Ordering::SeqCst);
         Ok(())
@@ -204,7 +223,7 @@ impl Driver for Fake {
         if !(4_000_000_000..=8_000_000_000).contains(&hz) {
             return Err(bad_request("fake: frequency not supported"));
         }
-        self.set_gain([0; 3])?; // refused at the same times
+        self.refuse_while_sweeping()?;
         let start = now_ns();
         let done = start + self.retune_us.unwrap_or(750) as i64 * 1000;
         {
@@ -218,10 +237,9 @@ impl Driver for Fake {
         Ok(())
     }
 
-    fn set_gain(&self, _: Gain) -> Result<()> {
-        if self.state.lock().unwrap().sweep.is_some() {
-            return Err(error("fake: busy sweeping"));
-        }
+    fn set_gain(&self, gain: Gain) -> Result<()> {
+        self.refuse_while_sweeping()?;
+        self.scale.store(gain_factor(gain).to_bits(), Ordering::Relaxed);
         Ok(())
     }
 
