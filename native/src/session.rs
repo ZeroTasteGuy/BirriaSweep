@@ -170,6 +170,10 @@ struct Stats {
 /// Pause before tuning again after lost samples: a computer that is too slow must not flood the stick.
 const LOST_PAUSE: Duration = Duration::from_millis(20);
 
+/// How long the narrow view stays on one of its two tunings. Changing takes 1 to 3 ms, in which
+/// nothing is received, and what the notch shows is this old.
+const TURN_NS: i64 = 500_000_000;
+
 /// Steps on their way through USB and processing. Far less than the ring holds.
 const JOBS: usize = 16;
 
@@ -360,10 +364,7 @@ impl Session {
             self.sweep_all(generation, &whole, submit)?;
         }
         self.start_over();
-        match self.outside_notch(sweep) {
-            Some(tuned) => self.watch(generation, sweep, tuned),
-            None => self.sweep_all(generation, sweep, submit),
-        }
+        if sweep.count == 1 { self.watch(generation, sweep) } else { self.sweep_all(generation, sweep, submit) }
     }
 
     fn start_over(&self) {
@@ -457,7 +458,7 @@ impl Session {
         let begun = now_ns();
         let (send, rate) = {
             let mut pacer = lock(&self.pacer);
-            let send = pacer.send(index, begun) || sweep.count == 1; // every row of a single tuning counts
+            let send = pacer.send(index, begun);
             (send && !sweep.calibration, pacer.rate(begun, sweep.count))
         };
         if let Some(rate) = rate.filter(|_| !sweep.calibration) {
@@ -552,27 +553,38 @@ impl Session {
         false
     }
 
-    /// Where to tune so that the whole range fits in one tuning with the DC notch just above it.
-    /// None if it is too wide: then two tunings take turns and show each other's notch.
-    fn outside_notch(&self, sweep: &Sweep) -> Option<f64> {
+    /// How to show a range that fits in one tuning: the centre of the rows, and by how many bins
+    /// above it to tune. Up to about half the span, the DC notch goes just above the range.
+    /// Otherwise two tunings take turns and show each other's notch.
+    fn single_tunings(&self, sweep: &Sweep) -> (f64, Vec<i64>) {
         let plan = &sweep.plan;
         let above = sweep.stop_hz + DC_GUARD_HZ + 2.0 * plan.bin_hz;
         let tuned = (above / plan.bin_hz).ceil() * plan.bin_hz;
-        (tuned - (plan.keep / 2) as f64 * plan.bin_hz <= sweep.start_hz).then_some(tuned)
+        if tuned - (plan.keep / 2) as f64 * plan.bin_hz <= sweep.start_hz {
+            return (tuned, vec![0]);
+        }
+        // In the middle, where the filter takes least, and on the page's grid of bins.
+        let middle = sweep.start_hz + ((sweep.stop_hz - sweep.start_hz) / 2.0 / plan.bin_hz).round() * plan.bin_hz;
+        (middle, if plan.shift > 0 { vec![-plan.shift, plan.shift] } else { vec![0] })
     }
 
     /// A sweep range that fits in one tuning: tune once and analyse the stream window after
     /// window, so short bursts (video, telemetry, Wi-Fi packets) show up. A wide sweep sees each
     /// frequency for 0.4 ms per pass; this sees all of the signal unless the computer is too slow.
-    fn watch(&self, generation: u64, sweep: &Sweep, tuned: f64) -> Result<()> {
+    fn watch(&self, generation: u64, sweep: &Sweep) -> Result<()> {
         let plan = &sweep.plan;
         let ring = self.stick.ring;
         let size = (self.config.watch_samples / plan.fft_size * plan.fft_size).max(plan.fft_size);
         let mut iq: Vec<Iq> = vec![[0; 2]; size];
+        let (centre, shifts) = self.single_tunings(sweep);
+        let mut turns = shifts.iter().cycle();
+        let (mut since, mut rows, mut worked) = (now_ns(), 0u32, 0);
+        let (mut told, mut since_told) = (since, 0u32);
         'tune: while self.wanted(generation) {
-            let mut start = self.stick.tune(tuned as u64)? + self.config.settle(host_settle_us(self.config.rate));
-            let (mut since, mut rows, mut worked) = (now_ns(), 0u32, 0);
-            let (mut told, mut since_told) = (since, 0u32);
+            let shift = *turns.next().expect("never empty");
+            lock(&self.dsp).new_turn(shift);
+            let mut start = self.stick.tune((centre + shift as f64 * plan.bin_hz) as u64)? + self.config.settle(host_settle_us(self.config.rate));
+            let turned = now_ns();
             while self.wanted(generation) {
                 let cancelled = || self.stick.failed() || !self.wanted(generation);
                 match ring.wait(start, size, 1000, cancelled) {
@@ -593,7 +605,7 @@ impl Session {
                 }
                 let begun = now_ns();
                 let mut dsp = lock(&self.dsp);
-                let _ = self.sink.binary(dsp.watch_row(plan, &iq, tuned, self.config.watch_detector));
+                let _ = self.sink.binary(dsp.watch_row(plan, &iq, centre, shift, self.config.watch_detector));
                 drop(dsp);
                 worked += now_ns() - begun;
                 rows += 1;
@@ -604,6 +616,9 @@ impl Session {
                     (told, since_told) = (now_ns(), 0);
                 }
                 start += size as u64;
+                if shifts.len() > 1 && now_ns() - turned > TURN_NS {
+                    continue 'tune;
+                }
                 if ring.position() > start + crate::ring::CAPACITY / 4 {
                     start = ring.position(); // too slow for everything: skip to the present
                 }

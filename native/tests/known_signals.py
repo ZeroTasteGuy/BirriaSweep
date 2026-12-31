@@ -250,6 +250,43 @@ def live(rate):
     return f'steady tones keep their level within {worst:.1f} dB from snapshot to snapshot'
 
 
+def narrow(rate):
+    """A range of 30 MHz in one tuning: a packet as wide as HDZero's (23.4 MHz) shows in full in the
+    rows in which it is on, and tones show once, also where a tuning has its notch."""
+    centre, start, shift, size = 5.8e9, 5785e6, round(1e6 / BIN) * BIN, 4 * CAPTURE
+    keep = int(SPAN[rate] / BIN) // 2 * 2
+    header = {'rate': rate, 'span': SPAN[rate], 'dc_offset': 2e6, 'flat_steps': 0, 'fft': FFT}
+    def rows(air_at, turns=4, per_turn=6):
+        steps, data = [], []
+        for i in range(turns * per_turn):
+            side = 1 if i // per_turn % 2 else -1
+            data += [air_at(i).capture(centre + side * shift, i).tobytes() for _ in range(size // CAPTURE)]
+            steps.append({'kind': 'watch', 'samples': size, 'centre': centre, 'side': side, 'turn': i % per_turn == 0, 'detector': 'mean'})
+        out = run(header, steps, data)
+        firsts = {struct.unpack_from('<Q', m)[0] for m in out}
+        assert firsts == {round(centre - keep // 2 * BIN)}, firsts
+        return np.array([np.frombuffer(m, '<f4', -1, 8) for m in out]), centre - keep // 2 * BIN
+    at = lambda hz, first: int(round((hz - first) / BIN))
+    offs = [round(x / BIN) * BIN for x in (-14.5e6, -1e6, 0, 1e6, 9e6)]
+    lines, first = rows(lambda i, air=Air(rate, [(centre + o, -40, 0, 1e9) for o in offs]): air)
+    rest = np.ones(lines.shape[1], bool)
+    for o in offs:
+        b = at(centre + o, first)
+        got = lines[6:, b]                         # the first turn has nothing to show in its notch
+        sag = max(-db(np.interp(o + s * shift, np.fft.fftshift(Air(rate).f), np.fft.fftshift(Air(rate).gain)) ** 2 + 1e-9) for s in (-1, 1) if abs(o + s * shift) > 4e5)
+        assert (got > -46.02 + OFFSET - sag - 0.5).all() and (got < -46.02 + OFFSET + 0.5).all(), (o, got.min(), got.max(), sag)
+        rest[max(0, b - 60):b + 61] = False
+    extra = lines[6:, rest].max() - floor_level(rate)
+    assert extra < 4, extra
+    quiet, packet = Air(rate), Air(rate, bands=[(centre, 23.4e6, -80)])
+    lines, first = rows(lambda i: packet if i % 6 in (2, 3) else quiet)
+    inside = slice(at(centre - 11e6, first), at(centre + 11e6, first))
+    for i in range(6, len(lines)):
+        share = (lines[i, inside] > (floor_level(rate) - 80) / 2).mean()
+        assert share > 0.98 if i % 6 in (2, 3) else share < 0.02, (i, share)
+    return '30 MHz range: 23.4 MHz packets show whole and only while they are on, tones once and also in the notch'
+
+
 race = [(5658e6 + 37e6 * i, 20e6, -80) for i in range(8)]
 jobs = {}
 for rate in (40_000_000, 80_000_000):
@@ -266,6 +303,7 @@ for rate in (40_000_000, 80_000_000):
     jobs[f'{M} combined'] = lambda r=rate: combined(r, 5600, 6000)
     jobs[f'{M} finest bins'] = lambda r=rate: one_fft(r)
     jobs[f'{M} short bursts'] = lambda r=rate: short_bursts(r)
+    jobs[f'{M} narrow view'] = lambda r=rate: narrow(r)
     jobs[f'{M} live view'] = lambda r=rate: live(r)
     # Every step holds a signal at the same place: no way to tell it from the filter, so nothing may
     # be learned and the picture stays within the filter's own sag.

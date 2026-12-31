@@ -23,8 +23,9 @@ const GARBAGE: f32 = 3000.0;
 
 pub struct Fake {
     pub rate: u32,
-    /// Duration of a retune seen by the caller; 0.75 ms was measured on the real stick.
-    pub retune_us: u32,
+    /// Duration of a retune; by default as on the real stick, 0.75 ms from the computer and 0.4 ms
+    /// when it sweeps by itself.
+    pub retune_us: Option<u32>,
     /// End the stream with an overrun this long after it starts.
     pub overrun_after_ms: Option<u32>,
     pub stick_sweep: bool,
@@ -41,7 +42,7 @@ struct State {
 }
 
 impl Fake {
-    pub fn new(rate: u32, retune_us: u32, overrun_after_ms: Option<u32>, stick_sweep: bool) -> Self {
+    pub fn new(rate: u32, retune_us: Option<u32>, overrun_after_ms: Option<u32>, stick_sweep: bool) -> Self {
         Fake {
             rate,
             retune_us,
@@ -92,7 +93,8 @@ impl Fake {
         let Some((list, samples, settle)) = self.state.lock().unwrap().sweep.clone() else { return false };
         let ns = |n: u32| n as i64 * 1_000_000_000 / self.rate as i64;
         *index %= list.len();
-        let start = *t + self.retune_us as i64 * 1000 + ns(settle);
+        let retune_us = self.retune_us.unwrap_or(400);
+        let start = *t + retune_us as i64 * 1000 + ns(settle);
         iq.resize(samples as usize, [0; 2]);
         for (i, part) in iq.chunks_mut(256).enumerate() {
             self.signal(start + ns(i as u32 * 256), list[*index] as f64, part);
@@ -103,7 +105,7 @@ impl Fake {
         let state = self.state.lock().unwrap();
         if state.sweep.is_some() {
             // SAFETY: valid buffer, and this is the only thread that writes to the ring.
-            unsafe { ring.step(iq.as_ptr().cast(), iq.len(), *index as u32, self.retune_us) };
+            unsafe { ring.step(iq.as_ptr().cast(), iq.len(), *index as u32, retune_us) };
         }
         *index += 1;
         true
@@ -189,7 +191,7 @@ impl Driver for Fake {
         }
         self.set_gain([0; 3])?; // refused at the same times
         let start = now_ns();
-        let done = start + self.retune_us as i64 * 1000;
+        let done = start + self.retune_us.unwrap_or(750) as i64 * 1000;
         {
             let mut state = self.state.lock().unwrap();
             state.tunes.push((start, done + SETTLE_NS, hz as f64));

@@ -49,6 +49,7 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
   only the newest gain or range is applied: at most 4 sweep loads or 10 gain changes a second.
 - **Overruns:** the stream is reopened at most three times a minute. Every window that touches the
   gap is dropped.
+- **No stick at the start:** the page loads all the same and says what is missing.
 - **Hung or unplugged stick:** after two failed starts the bridge leaves the stick alone and tells the
   page to plug it in again. It then carries on with the same view by itself.
 - **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,
@@ -74,9 +75,11 @@ sweeps the whole band once for up to 1.5 s before it starts.
 **Short bursts.** The FFTs overlap by half. Without that, a 10 us burst could lose 36 dB when it fell
 between two FFTs; now at most 6 dB.
 
-**Narrow ranges.** A range that fits in one tuning is watched without a gap, with the DC notch just
-outside it. That works up to about 17 MHz (21 MHz at 80 MS/s). Wider ones alternate between two
-tunings that show each other's notch, where the Python bridge drew a line across 0.8 MHz.
+**Narrow ranges.** A range that fits in one step (35 MHz, 45 MHz at 80 MS/s) is received without
+retuning. Up to about 17 MHz (21 MHz at 80 MS/s) the DC notch is just outside it and nothing is
+missed. In wider ones the notch lies in the middle, so two tunings take turns of 0.5 s. About 1% of
+the time is lost to the changes, and a strip of 0.8 MHz shows what the other tuning received there
+0.5 s earlier; after the first turn nothing is made up. The Python bridge drew a line across it.
 
 A signal inside the DC notch (0.8 MHz around each tuned frequency, moved between passes) is filled
 from the pass before, so it appears and disappears a pass or two late.

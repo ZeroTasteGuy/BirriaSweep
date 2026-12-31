@@ -197,7 +197,12 @@ pub fn dsp() -> io::Result<()> {
                 let offset = (get(&header, "dc_offset") * iq.len() as f64 / rate as f64).round_ties_even() as i64;
                 dsp.live(iq, rate, centre as i64, side, offset)
             }
-            Some("watch") => dsp.watch_row(&plan, iq, centre, detector),
+            Some("watch") => {
+                if step["turn"] == true {
+                    dsp.new_turn(side * plan.shift);
+                }
+                dsp.watch_row(&plan, iq, centre, side * plan.shift, detector)
+            }
             _ => dsp.sweep_row(&plan, iq, centre, side * plan.shift, header["learn"] != false, step["hold"] != true).unwrap_or(&[]),
         };
         out.write_all(&(message.len() as u32).to_le_bytes())?;

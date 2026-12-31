@@ -59,7 +59,7 @@ Without a page:
 
 Without a stick:
   --fake                 synthetic signals in real time, with garbage while retuning
-  --fake-retune-us N     duration of a fake retune (default 750)
+  --fake-retune-us N     duration of a fake retune (default 750, 400 when it sweeps by itself)
   --fake-overrun-ms N    the fake stream overruns this long after each start
 
 Stop with Ctrl+C or: curl -X POST http://127.0.0.1:8075/quit. Never kill it hard: the stick then
@@ -82,7 +82,7 @@ struct Args {
     csv: Option<PathBuf>,
     probe: Option<(f64, f64)>,
     fake: bool,
-    fake_retune_us: u32,
+    fake_retune_us: Option<u32>,
     fake_overrun_ms: Option<u32>,
     config: Config,
 }
@@ -105,7 +105,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         csv: None,
         probe: None,
         fake: false,
-        fake_retune_us: 750,
+        fake_retune_us: None,
         fake_overrun_ms: None,
         config: Config {
             rate: 40_000_000,
@@ -168,12 +168,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--csv" => a.csv = Some(number(v, &name)?),
             "--probe-settle" => a.probe = Some((number(v, &name)?, number(v, &name)?)),
             "--fake" => a.fake = true,
-            "--fake-retune-us" => a.fake_retune_us = number(v, &name)?,
+            "--fake-retune-us" => a.fake_retune_us = Some(number(v, &name)?),
             "--fake-overrun-ms" => a.fake_overrun_ms = Some(number(v, &name)?),
             _ => return Err(format!("unknown option {name} (see --help)")),
         }
     }
-    a.config.watch_samples = ((watch_ms * a.config.rate as f64 / 1000.0) as usize).clamp(2048, 262_144);
+    a.config.watch_samples = ((watch_ms * a.config.rate as f64 / 1000.0).round() as usize).clamp(2048, 262_144);
     Ok(a)
 }
 
@@ -196,7 +196,7 @@ fn run(mut args: Args) -> Result<(), Error> {
     };
     let rate = args.config.rate;
     let driver: Box<dyn Driver> = if args.fake {
-        Box::new(fake::Fake::new(rate, args.fake_retune_us, args.fake_overrun_ms, args.scheduler == "stick"))
+        Box::new(fake::Fake::new(rate, args.fake_retune_us, args.fake_overrun_ms, args.scheduler != "host"))
     } else {
         let lib = args
             .lib
@@ -208,12 +208,18 @@ fn run(mut args: Args) -> Result<(), Error> {
     if args.scheduler == "stick" && !driver.can_sweep() {
         return Err(error("this driver build has no birriasdr_sweep_start; use --scheduler host"));
     }
-    let stick = Stick::open(driver, rate).map_err(|e| {
-        error(format!(
+    let (stick, problem) = Stick::open(driver, rate);
+    if let Some(e) = problem {
+        let text = format!(
             "Could not open the stick: {e}\nCheck: stick in a USB 3 port, libusbK driver installed (docs/INSTALL.md), \
-             no other program using it. Replug the stick and try again."
-        ))
-    })?;
+             no other program using it."
+        );
+        if tool || sys::stopping() {
+            let _ = stick.close();
+            return Err(error(text));
+        }
+        log!("{text}\nThe page works already. It uses the stick as soon as it is plugged in.");
+    }
     if args.scheduler == "host" {
         stick.use_sweep.store(false, Ordering::Relaxed);
     }

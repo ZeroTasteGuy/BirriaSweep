@@ -106,7 +106,7 @@ def fake_stick(scheduler):
     rows = check_rows(messages, 5600, 6000, 12, scheduler)
     page.send(cmd='gain', lna=1, lpf=4, digital=0)   # while it sweeps
     check_rows(page.collect(0.5), 5600, 6000, 12, scheduler)
-    assert page.rates and abs(page.rates[-1]['sweepsPerSecond'] - 62) < 10, page.rates
+    assert page.rates and abs(page.rates[-1]['sweepsPerSecond'] - (58 if scheduler == 'host' else 101)) < 10, page.rates
     clean = 0
     for r in rows[200:]:
         v = sorted(levels(r))
@@ -308,9 +308,60 @@ def broken(fault, *args):
         print(f'stick {fault}{" " + " ".join(args) if args else ""}: told after {told:.1f} s, goes on {back:.1f} s after the replug')
 
 
-tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files]
+def narrow(rate, stop):
+    """A range in one tuning, with the notch inside it: nearly every sample is used."""
+    b = Bridge('--fake', '--rate', str(rate))
+    page = Page(b.port)
+    page.send(cmd='sweep', startMHz=5785, stopMHz=stop, fftSize=1024)
+    page.collect(3)                                # the filter shape first
+    page.rates.clear()
+    begun = time.time()
+    rows = page.collect(5)
+    sent = len(rows) / (time.time() - begun)
+    first = struct.unpack_from('<Q', rows[0])[0]
+    assert len({r[:8] for r in rows}) == 1 and abs(((first - 5_785_000_000) / 19531.25 + 0.5) % 1 - 0.5) < 1e-3
+    assert (len(rows[0]) - 8) // 4 * 19531.25 + first >= stop * 1e6 and first <= 5_785_000_000
+    assert 0.97 * 610.4 < sent < 620 and abs(page.rates[-1]['rowsPerSecond'] - sent) < 12, (sent, page.rates)
+    line = [max(v) for v in zip(*(levels(r) for r in rows[-100:]))]
+    if stop > 5806:
+        peak = max(range(len(line)), key=line.__getitem__)
+        assert min(abs(first + peak * 19531.25 - hz) for hz in (5_806e6, 5_800e6)) < 60e3, peak
+    b.stop()
+    print(f'{rate} MS/s, 5785-{stop} MHz: {sent:.0f} rows/s, {sent / 6.104:.1f}% of the signal')
+
+
+def missing():
+    """Started without a stick: the page loads and says so; plugged in, it works."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'fault')
+        with open(path, 'w') as f: f.write('gone')
+        b = Bridge('--lib', mock, '--ui', folder_with_page(folder), env={'MOCK_FAULT': path})
+        assert urllib.request.urlopen(f'http://127.0.0.1:{b.port}/').status == 200
+        page = Page(b.port)
+        page.send(cmd='gain', lna=2, lpf=4, digital=0)
+        page.send(cmd='sweep', startMHz=5600, stopMHz=6000)
+        m = page.receive()
+        assert m['type'] == 'error' and 'unplugged' in m['message'], m
+        time.sleep(1)
+        with open(path, 'w') as f: f.write('ok')
+        assert isinstance(page.receive(), bytes) and len(page.collect(1)) > 300
+        out, _ = b.stop()
+        assert 'The page works already' in out
+        with open(path, 'w') as f: f.write('gone')
+        b = Bridge('--lib', mock, env={'MOCK_FAULT': path})
+        b.stop()                                   # never plugged in
+    print('started without a stick: says so, works once it is plugged in')
+
+
+def folder_with_page(folder):
+    with open(os.path.join(folder, 'index.html'), 'w') as f: f.write('<p>page')
+    return folder
+
+
+tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files,
+         lambda: narrow(80, 5815), lambda: narrow(80, 5830), lambda: narrow(40, 5815), lambda: narrow(80, 5800)]
 if mock:
-    tests += [lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
+    tests += [missing, lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
               lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
               lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),

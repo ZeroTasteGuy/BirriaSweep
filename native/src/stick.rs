@@ -1,7 +1,7 @@
 //! The receiver as the rest of the bridge sees it: one continuous stream that is retuned while it
 //! runs, restarted by itself after an overrun, and always closed cleanly.
 
-use crate::driver::{error, Driver, Gain, Result};
+use crate::driver::{error, Driver, Error, Gain, Result};
 use crate::log::log;
 use crate::ring::Ring;
 use crate::sys::{now_ns, stopping};
@@ -62,7 +62,8 @@ fn pause() {
 impl Stick {
     /// Opens the device and starts the stream. Leaked on purpose: threads and C callbacks refer to
     /// it until the process ends.
-    pub fn open(driver: Box<dyn Driver>, rate: u32) -> Result<&'static Stick> {
+    /// If that fails, the reason comes with it; the stick can still be plugged in later.
+    pub fn open(driver: Box<dyn Driver>, rate: u32) -> (&'static Stick, Option<Error>) {
         let use_sweep = driver.can_sweep();
         let stick: &'static Stick = Box::leak(Box::new(Stick {
             driver,
@@ -89,12 +90,12 @@ impl Stick {
         if result.is_err() && control.reader.is_some() {
             result = stick.revive(&mut control); // it opened; overruns do happen in the first second
         }
-        drop(control);
-        if let Err(e) = result {
-            let _ = stick.close();
-            return Err(e);
+        let problem = result.err();
+        if let Some(e) = &problem {
+            let _ = stick.stop(&mut control, 15 * SECOND);
+            *lock(&stick.ended) = Some(e.text.clone());
         }
-        Ok(stick)
+        (stick, problem)
     }
 
     pub fn failed(&self) -> bool {
@@ -270,7 +271,7 @@ impl Stick {
 
     fn check_up_locked(&'static self, control: &mut Control) -> Result<bool> {
         let (from, begun) = (self.ring.position(), now_ns());
-        while !self.failed() {
+        while !self.down(control) {
             // Buffered samples can still trickle in at first, so look twice.
             if self.ring.position() != from && now_ns() - begun > 400_000_000 {
                 let again = self.ring.position();

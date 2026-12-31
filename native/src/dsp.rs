@@ -105,6 +105,11 @@ pub struct Dsp {
     db: Vec<f32>,
     flat: Flatness,
     previous: HashMap<i64, StepMemory>,
+    /// Narrow view with the notch inside the range: what each of the two tunings (below, above)
+    /// saw, row by row during its last turn, where the other one has its notch.
+    turns: [Vec<Vec<f32>>; 2],
+    /// Rows so far in the current turn.
+    turn_rows: usize,
     /// (centre, side, spectrum) of the previous live capture.
     live_last: Option<(i64, i64, Vec<Complex32>)>,
     live: Vec<Complex32>,
@@ -124,6 +129,8 @@ impl Dsp {
             db: Vec::new(),
             flat: Flatness::new(flat_steps),
             previous: HashMap::new(),
+            turns: Default::default(),
+            turn_rows: 0,
             live_last: None,
             live: Vec::new(),
             live_join: 0.5,
@@ -134,6 +141,7 @@ impl Dsp {
     /// Forget what belongs to one sweep range. The filter shape stays: it is the stick's.
     pub fn new_sweep(&mut self) {
         self.previous.clear();
+        self.turns = Default::default();
         self.flat.recent.clear();
     }
 
@@ -250,17 +258,40 @@ impl Dsp {
         Some(&self.message)
     }
 
+    /// The narrow view begins a turn, tuned `shift` bins above its centre.
+    pub fn new_turn(&mut self, shift: i64) {
+        self.turns[(shift > 0) as usize].clear();
+        self.turn_rows = 0;
+    }
+
     /// One row of a range that fits in a single tuning. The filter shape is not learned here (a
     /// steady signal would never move out of its bins), only the one a wide sweep learned is used.
-    pub fn watch_row(&mut self, plan: &Plan, iq: &[Iq], tuned: f64, detector: Detector) -> &[u8] {
+    ///
+    /// The stick is tuned `shift` bins above `centre`. With a shift, two tunings take turns, and
+    /// the notch shows what the other one received there, row for row, in the turn before.
+    pub fn watch_row(&mut self, plan: &Plan, iq: &[Iq], centre: f64, shift: i64, detector: Detector) -> &[u8] {
         self.spectrum(plan, iq, detector);
         self.flat.select(plan.fft_size);
         self.flat.apply(&mut self.db);
         let (n, keep, guard) = (plan.fft_size, plan.keep, plan.guard() as usize);
-        let lo = n / 2 - keep / 2;
+        let lo = (n as i64 / 2 - keep as i64 / 2 - shift) as usize;
         let row = &mut self.db[lo..lo + keep];
-        interpolate(row, (keep / 2).saturating_sub(guard + 1), (keep / 2 + guard + 1).min(keep - 1));
-        self.start_message((tuned - (keep / 2) as f64 * plan.bin_hz).round_ties_even() as i64);
+        let notch = |shift: i64| {
+            let middle = (keep as i64 / 2 + shift) as usize;
+            middle.saturating_sub(guard)..(middle + guard + 1).min(keep)
+        };
+        let (hidden, side) = (notch(shift), (shift > 0) as usize);
+        let seen = &self.turns[1 - side];
+        if shift != 0 && !seen.is_empty() {
+            row[hidden].copy_from_slice(&seen[self.turn_rows % seen.len()]);
+        } else {
+            interpolate(row, hidden.start.saturating_sub(1), hidden.end.min(keep - 1));
+        }
+        if shift != 0 {
+            self.turns[side].push(row[notch(-shift)].to_vec());
+            self.turn_rows += 1;
+        }
+        self.start_message((centre - (keep / 2) as f64 * plan.bin_hz).round_ties_even() as i64);
         Self::push_row(&mut self.message, &self.db[lo..lo + keep]);
         &self.message
     }
