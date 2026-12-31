@@ -155,7 +155,7 @@ def wide(scheduler):
     clean = sum(sorted(levels(r))[1152] < -100 for r in rows)
     assert clean > 0.98 * len(rows), (clean, len(rows))
     rate = page.rates[-1]
-    assert rate['sweepsPerSecond'] > (150 if scheduler == 'stick' else 55), rate
+    assert rate['sweepsPerSecond'] > (150 if scheduler == 'stick' else 28), rate  # by PC, every retune costs dropped samples
     assert scheduler != 'stick' or rate['rowsPerSecond'] < 100, rate
     b.stop()
     print(f'80 MS/s, {scheduler}: {rate["sweepsPerSecond"]} sweeps/s sent as {rate["rowsPerSecond"]}, {clean} of {len(rows)} rows clean')
@@ -315,13 +315,14 @@ def narrow(rate, stop):
     page.send(cmd='sweep', startMHz=5785, stopMHz=stop, fftSize=1024)
     page.collect(3)                                # the filter shape first
     page.rates.clear()
+    page.collect(14)                               # losses that add up with every change of the tuning show
     begun = time.time()
     rows = page.collect(5)
     sent = len(rows) / (time.time() - begun)
     first = struct.unpack_from('<Q', rows[0])[0]
     assert len({r[:8] for r in rows}) == 1 and abs(((first - 5_785_000_000) / 19531.25 + 0.5) % 1 - 0.5) < 1e-3
     assert (len(rows[0]) - 8) // 4 * 19531.25 + first >= stop * 1e6 and first <= 5_785_000_000
-    assert 0.97 * 610.4 < sent < 620 and abs(page.rates[-1]['rowsPerSecond'] - sent) < 12, (sent, page.rates)
+    assert 0.985 * 610.4 < sent < 620 and abs(page.rates[-1]['rowsPerSecond'] - sent) < 12, (sent, page.rates)
     line = [max(v) for v in zip(*(levels(r) for r in rows[-100:]))]
     if stop > 5806:
         peak = max(range(len(line)), key=line.__getitem__)

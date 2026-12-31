@@ -420,7 +420,10 @@ impl Session {
                 submit(Job { generation, sweep: sweep.clone(), start, index, centre, shift: parity * sweep.plan.shift });
                 // The next retune may start once the stick has captured this step. The bound
                 // covers a gap in the stream, which makes positions jump.
-                if let Some(captured) = self.stick.ring.time_of(start + sweep.capture as u64) {
+                if self.stick.drops_samples() {
+                    // The clock lags after every retune, so only the arrival itself is certain.
+                    let _ = self.stick.ring.wait(start, sweep.capture, 50, || self.stick.failed() || !self.wanted(generation));
+                } else if let Some(captured) = self.stick.ring.time_of(start + sweep.capture as u64) {
                     sleep_until(captured.min(tuned_at + 50_000_000));
                 }
                 let mut stats = lock(&self.stats);

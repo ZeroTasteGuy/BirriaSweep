@@ -60,11 +60,14 @@ struct Clock {
     /// Written only by the stream thread. UNSET until deliveries have been watched for a while.
     offset: AtomicI64,
     updated: AtomicI64,
-    /// Smallest offset seen so far while `offset` is still unset, and when that began.
+    /// Smallest offset seen in the trial that is running (UNSET if none), and when it began.
     trial: AtomicI64,
     trial_since: AtomicI64,
     /// Asks the stream thread to start over; readers see no time meanwhile.
     stale: AtomicBool,
+    /// Samples may have been dropped unnoticed: find the offset anew in a trial. Until that ends
+    /// the old one stays in use.
+    shifted: AtomicBool,
 }
 
 const UNSET: i64 = i64::MAX;
@@ -92,31 +95,36 @@ impl Clock {
         let seen = now - self.sample_ns(position);
         if self.stale.load(Ordering::Relaxed) {
             self.offset.store(UNSET, Ordering::Relaxed);
-            self.trial.store(seen, Ordering::Relaxed);
-            self.trial_since.store(now, Ordering::Relaxed);
+            self.trial.store(UNSET, Ordering::Relaxed);
             self.stale.store(false, Ordering::Release);
         }
         let old = self.offset.load(Ordering::Relaxed);
-        let new = if old == UNSET {
-            let best = seen.min(self.trial.load(Ordering::Relaxed));
+        if self.trial.load(Ordering::Relaxed) == UNSET && (old == UNSET || self.shifted.swap(false, Ordering::AcqRel)) {
+            self.trial.store(seen, Ordering::Relaxed);
+            self.trial_since.store(now, Ordering::Relaxed);
+        }
+        let trial = self.trial.load(Ordering::Relaxed);
+        if trial != UNSET {
+            let best = seen.min(trial);
+            if now - self.trial_since.load(Ordering::Relaxed) >= TRIAL_NS {
+                self.trial.store(UNSET, Ordering::Relaxed);
+                self.updated.store(now, Ordering::Relaxed);
+                self.offset.store(best, Ordering::Release);
+                return;
+            }
             self.trial.store(best, Ordering::Relaxed);
-            if now - self.trial_since.load(Ordering::Relaxed) < TRIAL_NS {
+            if old == UNSET {
                 return;
             }
-            best
-        } else {
-            // Advance in whole milliseconds so that the rounding doesn't lose the drift.
-            let ms = (now - self.updated.load(Ordering::Relaxed)) / 1_000_000;
-            if ms <= 0 {
-                if seen < old {
-                    self.offset.store(seen, Ordering::Release);
-                }
-                return;
-            }
-            seen.min(old + ms * DRIFT_PPM)
-        };
-        self.updated.store(now, Ordering::Relaxed);
-        self.offset.store(new, Ordering::Release);
+        }
+        // Advance in whole milliseconds so that the rounding doesn't lose the drift.
+        let ms = (now - self.updated.load(Ordering::Relaxed)) / 1_000_000;
+        if ms > 0 {
+            self.updated.store(now, Ordering::Relaxed);
+            self.offset.store(seen.min(old + ms * DRIFT_PPM), Ordering::Release);
+        } else if seen < old {
+            self.offset.store(seen, Ordering::Release);
+        }
     }
 }
 
@@ -144,6 +152,7 @@ impl Ring {
                 trial: AtomicI64::new(UNSET),
                 trial_since: AtomicI64::new(0),
                 stale: AtomicBool::new(true),
+                shifted: AtomicBool::new(false),
             },
             marks: (0..MARKS).map(|_| Mark::default()).collect(),
             marks_in: AtomicU64::new(0),
@@ -221,6 +230,10 @@ impl Ring {
 
     // ---- reader side
 
+    pub fn rate(&self) -> i64 {
+        self.clock.rate
+    }
+
     pub fn position(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
@@ -236,6 +249,14 @@ impl Ring {
     /// Host time by which the stick has captured everything before `position`.
     pub fn time_of(&self, position: u64) -> Option<i64> {
         Some(self.clock.get()? + self.clock.sample_ns(position))
+    }
+
+    /// Call after a retune or gain change that may have paused the stick's samples (80 MS/s). The
+    /// driver doesn't count what it dropped, so a position now stands for a later time. The clock
+    /// follows within milliseconds. Meanwhile `position_at` is too high, by what was dropped, so a
+    /// window that starts there is still clean, and `time_of` too early.
+    pub fn may_have_dropped(&self) {
+        self.clock.shifted.store(true, Ordering::Release);
     }
 
     /// While the stick times a sweep the positions don't follow its clock. Call after starting
@@ -372,6 +393,23 @@ mod tests {
         }
         let error = ring.time_of(40_000_000).unwrap() - 1_000_000_000 - 20_000;
         assert!((0..1000).contains(&error), "{error}");
+    }
+
+    #[test]
+    fn the_clock_follows_dropped_samples() {
+        let ring = Ring::new(80_000_000);
+        let (mut position, mut now) = (0u64, 0i64);
+        for i in 1..5000 {
+            position += 65536;
+            now += 819_200;
+            if i % 20 == 0 {
+                now += 1_000_000; // a pause that nobody reports
+                ring.may_have_dropped();
+            }
+            ring.clock.arrived(position, now + 50_000 * (i % 3));
+        }
+        let lag = now - ring.time_of(position).unwrap();
+        assert!((-10_000..60_000).contains(&lag), "{lag}");
     }
 
     #[test]

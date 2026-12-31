@@ -151,11 +151,16 @@ impl Driver for Fake {
     }
 
     fn stream(&self, ring: &'static Ring) -> Result<()> {
-        let transfer = if self.rate == 80_000_000 { 65536 } else { 16384 };
+        // At 80 MS/s the stick sends nothing during a retune, and nobody is told: the samples after
+        // it carry on with the numbers of those before.
+        let pauses = self.rate == 80_000_000;
+        const CHUNK: usize = 16384;
+        let transfer = if pauses { 4 * CHUNK } else { CHUNK };
         let ns = |n: usize| n as i64 * 1_000_000_000 / self.rate as i64;
         let started = now_ns();
         let (mut t, mut first, mut index) = (started, 0u64, 0);
-        let (mut iq, mut step) = (vec![[0i16; 2]; transfer], Vec::new());
+        let (mut iq, mut step) = (vec![[0i16; 2]; CHUNK], Vec::new());
+        let mut pending: Vec<Iq> = Vec::with_capacity(2 * transfer);
         while !self.cancel.load(Ordering::SeqCst) {
             if self.overrun_after_ms.is_some_and(|ms| now_ns() - started > ms as i64 * 1_000_000) {
                 return Err(error("fake overrun (firmware state 9)"));
@@ -164,19 +169,29 @@ impl Driver for Fake {
                 continue;
             }
             index = 0;
-            sleep_until(t + ns(transfer) + 60_000); // the transfer completes
+            sleep_until(t + ns(CHUNK) + 60_000);
             let tunes = self.state.lock().unwrap().tunes.clone();
             for (i, part) in iq.chunks_mut(256).enumerate() {
                 let at = t + ns(i * 256);
                 let &(_, good, center) = tunes.iter().rev().find(|x| x.0 <= at + ns(256)).unwrap_or(&tunes[0]);
                 if at < good { self.garbage(at, part) } else { self.signal(at, center, part) }
             }
-            for packet in iq.chunks(2048) {
+            for (i, packet) in iq.chunks(2048).enumerate() {
+                let (from, to) = (t + ns(i * 2048), t + ns((i + 1) * 2048));
+                if !(pauses && tunes.iter().any(|x| x.0 < to && x.1 - SETTLE_NS > from)) {
+                    pending.extend_from_slice(packet);
+                }
+            }
+            t += ns(CHUNK);
+            if pending.len() < transfer {
+                continue; // the USB transfer isn't full yet
+            }
+            for packet in pending[..transfer].chunks(2048) {
                 // SAFETY: valid buffer, and this is the only thread that writes to the ring.
                 unsafe { ring.stream(packet.as_ptr().cast(), packet.len(), first) };
                 first += packet.len() as u64;
             }
-            t += ns(transfer);
+            pending.drain(..transfer);
         }
         Ok(())
     }

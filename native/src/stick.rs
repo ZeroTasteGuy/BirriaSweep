@@ -314,6 +314,17 @@ impl Stick {
         wanted()
     }
 
+    /// At 80 MS/s the driver pauses the samples while it retunes or changes the gain.
+    pub fn drops_samples(&self) -> bool {
+        self.ring.rate() == 80_000_000
+    }
+
+    fn may_have_dropped(&self) {
+        if self.drops_samples() {
+            self.ring.may_have_dropped();
+        }
+    }
+
     fn rest(&self, ns: i64) {
         self.rest_until.fetch_max(now_ns() + ns, Ordering::AcqRel);
     }
@@ -326,6 +337,7 @@ impl Stick {
         for _ in 0..2 {
             self.controlled(&mut control, |d| d.tune(hz))?;
             control.center = hz;
+            self.may_have_dropped();
             let deadline = now_ns() + SECOND;
             while now_ns() < deadline && !self.failed() {
                 if let Some(position) = self.ring.position_at(now_ns()) {
@@ -350,6 +362,7 @@ impl Stick {
         let ended = self.halt_sweep(&mut control);
         let result = ended.and_then(|_| self.controlled(&mut control, |d| d.set_gain(gain)));
         self.rest(REST_AFTER_GAIN_NS);
+        self.may_have_dropped();
         if result.is_ok() {
             control.gain = gain;
         }
