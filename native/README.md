@@ -89,6 +89,25 @@ from the pass before, so it appears and disappears a pass or two late.
 The first prints sweeps per second, restarts, median and highest level as one JSON line. The second
 shows how long after a PC-timed retune the samples are disturbed; `--settle-us` must be longer.
 
+## Raspberry Pi: will it keep up? (estimate)
+
+Not measured on a Pi. The ARM build passes `known_signals.py` under emulation, which says nothing
+about speed. The numbers below come from its counted instructions, assuming 0.8 to 1.6 instructions
+per clock on a Pi 4 (1.8 GHz) and 2 to 3 on a Pi 5 (2.4 GHz), and from published
+[Pi 4](https://openbenchmarking.org/result/2110013-IB-PI4BENCH082&export=txt&grw&rdt) and
+[Pi 5](https://www.cnx-software.com/2023/11/05/raspberry-pi-5-review-raspberry-pi-os-bookworm-benchmarks-power-consumption/)
+benchmarks.
+
+| At 80 MS/s | Needs | Pi 4 | Pi 5 |
+|---|---|---|---|
+| Stick-timed sweep: FFT thread | 1.07 M instructions per 0.61 ms step | 0.37-0.74 ms, borderline | 0.15-0.22 ms, fine |
+| Sweep: USB and memory | 107 MB/s, copied about 4 times | about 17% of memory speed, fine | about 8%, fine |
+| Narrow or live view: USB | 320 MB/s without a break | about the port's limit, likely overruns | disks reach 388 MB/s, little margin |
+| Narrow view: FFT thread | 9.3 M instructions per 1.64 ms | 3.2-6.4 ms, sees 25-50% of the signal | 1.3-1.9 ms, borderline |
+
+At 40 MS/s the USB load of the narrow and live views halves. A computer that is too slow skips
+steps: the picture stays right and only gets slower.
+
 ## Test (no stick)
 
     cargo test --release
