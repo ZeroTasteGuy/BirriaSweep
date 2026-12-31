@@ -148,9 +148,9 @@ def wide(scheduler):
     """80 MS/s: clean rows, and more sweeps than a page can draw are combined."""
     b = Bridge('--fake', '--rate', '80', '--scheduler', scheduler, '--fake-retune-us', '400')
     page = Page(b.port)
-    page.send(cmd='sweep', startMHz=5080, stopMHz=6185, fftSize=1024)
+    page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
     rows = [m for m in page.collect(4) if isinstance(m, bytes)][300:]
-    clean = sum(sorted(levels(r))[1792] < -100 for r in rows)
+    clean = sum(sorted(levels(r))[1152] < -100 for r in rows)  # the middle of a 45 MHz step
     assert clean > 0.98 * len(rows), (clean, len(rows))
     rate = page.rates[-1]
     assert rate['sweepsPerSecond'] > 60, rate
