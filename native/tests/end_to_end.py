@@ -215,6 +215,7 @@ def stalls(*args, dies=False):
             set_fault('overrun')
         while not isinstance(m := page.receive(), dict): pass
         assert m['type'] == 'error' and 'opened again in 3 s' in m['message'], m
+        b.wait_for('opened again in 3 s')          # the log reaches this test a little after the page's message
         assert opens() == 4 and sum('mock: close' in l for l in b.lines) == 4, b.lines
         begun = time.time()
         if dies:
@@ -226,7 +227,9 @@ def stalls(*args, dies=False):
             set_fault('gone')
             time.sleep(1)
             set_fault('ok')
-            assert isinstance(page.receive(), bytes) and opens() == before + 1
+            assert isinstance(page.receive(), bytes)
+            time.sleep(0.2)
+            assert opens() == before + 1, b.lines
         else:
             for i in range(20):                    # a dragged slider neither shortens the rest nor adds a try
                 page.send(cmd='gain', lna=i % 4, lpf=4, digital=0)
