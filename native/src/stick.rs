@@ -11,6 +11,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const RESTARTS_PER_MINUTE: usize = 3;
+/// After that many the computer or the stick needs a break. It stays closed this many times
+/// `rest_s` (20 s), then gets one new try, up to five times in a quarter of an hour.
+const LONG_RESTS: [i64; 5] = [1, 1, 2, 3, 3];
+const LONG_RESTS_WITHIN_NS: i64 = 900 * SECOND;
 /// The library notices an overrun after 250 ms of silence and then resets the stick; with its
 /// time-outs that can take a few seconds.
 const DYING_NS: i64 = 6_000_000_000;
@@ -21,14 +25,28 @@ const SECOND: i64 = 1_000_000_000;
 const REST_AFTER_SWEEP_NS: i64 = SECOND / 4;
 const REST_AFTER_GAIN_NS: i64 = SECOND / 10;
 
+/// What a stick that is down needs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Trouble {
+    /// It doesn't open or hangs: only plugging it in again helps.
+    Replug,
+    /// It is closed until this time and may then be opened again.
+    Resting(i64),
+    /// It opens every time but keeps stopping.
+    KeepsStopping,
+}
+
 pub struct Stick {
     driver: Box<dyn Driver>,
+    rest_s: i64,
     pub ring: &'static Ring,
     /// Serialises everything that controls the device.
     control: Mutex<Control>,
     /// Why the stream ended; set by the stream thread as its last act.
     ended: Mutex<Option<String>>,
     failed: AtomicBool,
+    /// The bridge itself is ending the stream.
+    closing: AtomicBool,
     /// Cleared when the driver's stick-timed sweep turned out not to work.
     pub use_sweep: AtomicBool,
     pub restarts: AtomicU64,
@@ -48,7 +66,11 @@ struct Control {
     sweep: Option<(Vec<u64>, u32, u32)>,
     sweeps: u64,
     closed: bool,
+    /// Times of the last restarts and of the last long rests.
     recent: Vec<i64>,
+    rests: Vec<i64>,
+    failed_starts: u32,
+    trouble: Trouble,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,10 +85,11 @@ impl Stick {
     /// Opens the device and starts the stream. Leaked on purpose: threads and C callbacks refer to
     /// it until the process ends.
     /// If that fails, the reason comes with it; the stick can still be plugged in later.
-    pub fn open(driver: Box<dyn Driver>, rate: u32) -> (&'static Stick, Option<Error>) {
+    pub fn open(driver: Box<dyn Driver>, rate: u32, rest_s: u32) -> (&'static Stick, Option<Error>) {
         let use_sweep = driver.can_sweep();
         let stick: &'static Stick = Box::leak(Box::new(Stick {
             driver,
+            rest_s: rest_s as i64,
             ring: Box::leak(Box::new(Ring::new(rate))),
             control: Mutex::new(Control {
                 reader: None,
@@ -77,14 +100,19 @@ impl Stick {
                 sweeps: 0,
                 closed: false,
                 recent: Vec::new(),
+                rests: Vec::new(),
+                failed_starts: 0,
+                trouble: Trouble::Replug,
             }),
             ended: Mutex::new(None),
             failed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             use_sweep: AtomicBool::new(use_sweep),
             restarts: AtomicU64::new(0),
             sweep: AtomicU64::new(0),
             rest_until: AtomicI64::new(0),
         }));
+        let _ = std::thread::Builder::new().name("watch".into()).spawn(|| stick.ring.watch.check_punctuality());
         let mut control = lock(&stick.control);
         let mut result = stick.start(&mut control);
         if result.is_err() && control.reader.is_some() {
@@ -113,12 +141,16 @@ impl Stick {
         self.ring.restart();
         *lock(&self.ended) = None;
         self.failed.store(false, Ordering::Release);
+        self.closing.store(false, Ordering::Release);
         control.silent = false;
         let reader = std::thread::Builder::new().name("usb-reader".into()).spawn(move || {
             let why = match self.driver.stream(self.ring) {
                 Ok(()) => "stream ended".to_string(), // only after a cancel
                 Err(e) => e.text,
             };
+            if !self.closing.load(Ordering::Acquire) {
+                log!("{why}; {}", self.ring.watch.report(now_ns()));
+            }
             *lock(&self.ended) = Some(why);
             self.failed.store(true, Ordering::Release);
         });
@@ -151,6 +183,7 @@ impl Stick {
         let Some(reader) = control.reader.take() else { return Ok(()) };
         let begun = now_ns();
         let mut told = begun;
+        self.closing.store(true, Ordering::Release);
         while !reader.is_finished() {
             let now = now_ns();
             if now - begun > patience_ns {
@@ -169,9 +202,9 @@ impl Stick {
     }
 
     /// Reopen the device at the same frequency and gain if the stream has stopped. The stick
-    /// sometimes overruns (firmware state 9); this brings it back, at most three times a minute.
+    /// sometimes overruns (firmware state 9); this brings it back, at most three times a minute;
+    /// then it rests, see `LONG_RESTS`.
     fn revive(&'static self, control: &mut Control) -> Result<()> {
-        let mut failed_starts = 0;
         loop {
             if control.closed || stopping() {
                 return Err(error("the bridge is shutting down"));
@@ -181,15 +214,30 @@ impl Stick {
             }
             let why = self.why();
             let now = now_ns();
-            control.recent.retain(|t| now - t < 60 * SECOND);
-            if control.recent.len() >= RESTARTS_PER_MINUTE {
-                return Err(error(format!("stream stopped: {why} (already restarted {RESTARTS_PER_MINUTE} times this minute)")));
-            }
-            if failed_starts == 2 {
+            if control.failed_starts >= 2 {
+                control.failed_starts = 0; // for when it has been plugged in again
+                control.trouble = Trouble::Replug;
                 return Err(error(format!("the stick doesn't start: {why}"))); // more tries only strain a stick that hangs
             }
+            if let Trouble::Resting(until) = control.trouble {
+                if now < until {
+                    return Err(error(format!("stream stopped: {why}")));
+                }
+                control.trouble = Trouble::Replug;
+                control.recent = vec![now; RESTARTS_PER_MINUTE - 1]; // one try, then the next rest
+            }
+            control.recent.retain(|t| now - t < 60 * SECOND);
+            if control.recent.len() >= RESTARTS_PER_MINUTE {
+                self.begin_rest(control, now)?;
+                return Err(error(format!("stream stopped: {why} (already restarted {RESTARTS_PER_MINUTE} times this minute)")));
+            }
+            control.trouble = Trouble::Replug; // unless the restart works
             control.recent.push(now);
-            log!("stream stopped: {why}");
+            if self.failed() {
+                log!("stream stopped: {why}"); // with the details above
+            } else {
+                log!("stream stopped: {why}; {}", self.ring.watch.report(now));
+            }
             if let Err(e) = self.stop(control, 15 * SECOND) {
                 if control.reader.is_some() {
                     return Err(e);
@@ -202,16 +250,52 @@ impl Stick {
             }
             match self.start(control) {
                 Ok(()) => {
+                    control.failed_starts = 0;
                     self.restarts.fetch_add(1, Ordering::Relaxed);
                     log!("stream restarted after {:.1} s", (now_ns() - now) as f64 / 1e9);
                 }
                 Err(e) => {
                     *lock(&self.ended) = Some(e.text);
                     control.silent = true;
-                    failed_starts += 1;
+                    control.failed_starts += 1;
                 }
             }
         }
+    }
+
+    /// Bring the stream back if it has ended.
+    pub fn keep_running(&'static self) -> Result<()> {
+        self.revive(&mut lock(&self.control))
+    }
+
+    /// Close a stick that has stopped too often, and decide when it may be opened again.
+    fn begin_rest(&self, control: &mut Control, now: i64) -> Result<()> {
+        control.trouble = Trouble::Replug; // if the reader hangs
+        let why = self.why();
+        if let Err(e) = self.stop(control, 15 * SECOND) {
+            if control.reader.is_some() {
+                return Err(e);
+            }
+            log!("closing the stick reported: {e}");
+        }
+        *lock(&self.ended) = Some(why);
+        control.rests.retain(|t| now - t < LONG_RESTS_WITHIN_NS);
+        control.trouble = match LONG_RESTS.get(control.rests.len()) {
+            Some(times) => {
+                control.rests.push(now);
+                Trouble::Resting(now_ns() + times * self.rest_s * SECOND)
+            }
+            None => {
+                control.rests.clear(); // whoever asks next starts afresh
+                control.recent.clear();
+                Trouble::KeepsStopping
+            }
+        };
+        Ok(())
+    }
+
+    pub fn trouble(&self) -> Trouble {
+        lock(&self.control).trouble
     }
 
     /// Whether the stream has ended and couldn't be brought back.
@@ -249,6 +333,9 @@ impl Stick {
                         Some(true) if gone => {
                             log!("the stick is back");
                             control.recent.clear();
+                            control.rests.clear();
+                            control.failed_starts = 0;
+                            control.trouble = Trouble::Replug;
                             drop(control);
                             std::thread::sleep(Duration::from_secs(1)); // Windows still sets it up
                             return wanted();

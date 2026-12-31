@@ -178,19 +178,67 @@ def closed_console():
 
 
 def overruns():
-    b = Bridge('--fake', '--fake-overrun-ms', '900')
+    """A stream that never lasts: three quick restarts, five tries after rests, then it waits for the page."""
+    b = Bridge('--fake', '--fake-overrun-ms', '900', '--reopen-after', '1')
     page = Page(b.port)
     page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
-    got, error = 0, None
-    while error is None:
+    got, errors, begun = 0, [], time.time()
+    while not errors or 'goes on by itself' in errors[-1]:
         m = page.receive()
-        if isinstance(m, dict): error = m
+        if isinstance(m, dict): errors.append(m['message'])
         else:
             got += 1
             assert got < 260 or sorted(levels(m))[896] < -90, 'garbage after a restart'
-    assert 'already restarted 3 times' in error['message'] and got > 1500, (got, error)
+    took = time.time() - begun
+    assert 'already restarted 3 times' in errors[0] and [e.split('again in ')[1][0] for e in errors[:-1]] == list('11233'), errors
+    assert 'keeps stopping' in errors[-1] and not any('plug' in e for e in errors) and got > 3000 and took > 13, (got, took, errors)
+    page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
+    assert isinstance(page.receive(), bytes)       # asked again, it starts again
     b.stop()
-    print(f'overruns: 3 restarts, {got} rows, then the error the page expects')
+    print(f'overruns: 3 restarts, 5 tries after rests, {got} rows, then the error the page expects')
+
+
+def stalls(*args, dies=False):
+    """The computer stalls for a while: one message, a rest with the stick closed, and it goes on by itself."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'fault')
+        def set_fault(word):
+            with open(path, 'w') as f: f.write(word)
+        set_fault('ok')
+        b = Bridge('--lib', mock, '--reopen-after', '3', *args, env={'MOCK_FAULT': path})
+        page = Page(b.port)
+        page.s.settimeout(25)
+        page.send(cmd='sweep', startMHz=5600, stopMHz=6000)
+        opens = lambda: sum('mock: open' in l for l in b.lines)
+        for i in range(4):
+            assert all(isinstance(m, bytes) for m in page.collect(1.5))
+            set_fault('overrun')
+        while not isinstance(m := page.receive(), dict): pass
+        assert m['type'] == 'error' and 'opened again in 3 s' in m['message'], m
+        assert opens() == 4 and sum('mock: close' in l for l in b.lines) == 4, b.lines
+        begun = time.time()
+        if dies:
+            set_fault('hang')                      # now it really needs a replug, after one more rest
+            messages = [page.receive(), page.receive()]
+            assert 'goes on by itself' in messages[0]['message'] and 'Unplug the stick' in messages[1]['message'], messages
+            time.sleep(1)
+            before = opens()
+            set_fault('gone')
+            time.sleep(1)
+            set_fault('ok')
+            assert isinstance(page.receive(), bytes) and opens() == before + 1
+        else:
+            for i in range(20):                    # a dragged slider neither shortens the rest nor adds a try
+                page.send(cmd='gain', lna=i % 4, lpf=4, digital=0)
+                time.sleep(0.05)
+            page.send(cmd='rx')
+            page.send(cmd='sweep', startMHz=5700, stopMHz=5900)
+            while not isinstance(page.receive(), bytes): pass
+            assert 2.8 < time.time() - begun < 4.5 and opens() == 5, (time.time() - begun, b.lines)
+            assert len([m for m in page.collect(3) if isinstance(m, bytes)]) > 300
+        took = time.time() - begun
+        b.stop()
+        print(f'computer stalls{" " + " ".join(args) if args else ""}{", then the stick hangs" if dies else ""}: goes on by itself' + ('' if not dies else ' after the replug'))
 
 
 def stalled_page():
@@ -366,7 +414,7 @@ def folder_with_page(folder):
 tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files,
          lambda: narrow(80, 5815), lambda: narrow(80, 5830), lambda: narrow(40, 5815), lambda: narrow(80, 5800)]
 if mock:
-    tests += [missing, lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
+    tests += [stalls, lambda: stalls('--scheduler', 'host'), lambda: stalls('--rate', '80'), lambda: stalls(dies=True), missing, lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
               lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
               lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),

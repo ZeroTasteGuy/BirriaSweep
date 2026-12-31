@@ -16,6 +16,7 @@ mod session;
 mod stick;
 mod sys;
 mod tools;
+mod watch;
 
 use driver::{error, Driver, Error, Native};
 use log::log;
@@ -44,6 +45,7 @@ BirriaSweep bridge: an MT7921AU Wi-Fi stick as a spectrum analyser in the browse
   --scheduler MODE       auto: the stick times the sweep itself if its driver can; host; stick
   --batch N              samples per native callback, multiple of 2048 (default 2048)
   --usb-queue N          USB transfers queued in the driver, 4-256 (default 0: the driver's choice)
+  --reopen-after N       seconds the stick rests after repeated stops before it is opened again (20)
   --read-priority N      thread priority of the USB reader (0 normal, 1 above normal)
   --flat-steps N         sweep steps per update of the learned filter shape (default 24, 0 = off)
   --max-sweeps N         combine faster sweeps, keeping peaks, to about N/s (default 60, 0 = send all)
@@ -85,6 +87,7 @@ struct Args {
     fake: bool,
     fake_retune_us: Option<u32>,
     fake_overrun_ms: Option<u32>,
+    rest_s: u32,
     config: Config,
 }
 
@@ -108,6 +111,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         fake: false,
         fake_retune_us: None,
         fake_overrun_ms: None,
+        rest_s: 20,
         config: Config {
             rate: 40_000_000,
             span_hz: 35_000_000,
@@ -171,6 +175,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--fake-retune-us" => a.fake_retune_us = Some(number(v, &name)?),
             "--fake-overrun-ms" => a.fake_overrun_ms = Some(number(v, &name)?),
+            "--reopen-after" => a.rest_s = number::<u32>(v, &name)?.clamp(1, 600),
             _ => return Err(format!("unknown option {name} (see --help)")),
         }
     }
@@ -209,7 +214,7 @@ fn run(mut args: Args) -> Result<(), Error> {
     if args.scheduler == "stick" && !driver.can_sweep() {
         return Err(error("this driver build has no birriasdr_sweep_start; use --scheduler host"));
     }
-    let (stick, problem) = Stick::open(driver, rate);
+    let (stick, problem) = Stick::open(driver, rate, args.rest_s);
     if let Some(e) = problem {
         let text = format!(
             "Could not open the stick: {e}\nCheck: stick in a USB 3 port, libusbK driver installed (docs/INSTALL.md), \
@@ -262,6 +267,7 @@ fn main() -> ExitCode {
         return if tools::dsp().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     sys::install_stop_handler();
+    sys::prefer_this_process();
     let result = parse(argv.into_iter()).map_err(error).and_then(run);
     log::flush();
     sys::CLOSED.store(true, Ordering::SeqCst);

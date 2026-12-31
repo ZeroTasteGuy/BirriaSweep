@@ -50,6 +50,9 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
 - **Overruns:** the stream is reopened at most three times a minute. Every window that touches the
   gap is dropped.
 - **No stick at the start:** the page loads all the same and says what is missing.
+- **Repeated stops:** when a busy computer makes the stream stop a fourth time within a minute, the
+  bridge closes the stick, waits 20 s and opens it again by itself. If it stops again it waits up to
+  60 s, five times at most in 15 minutes. It asks for a replug only if the stick doesn't open.
 - **Hung or unplugged stick:** after two failed starts the bridge leaves the stick alone and tells the
   page to plug it in again. It then carries on with the same view by itself.
 - **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,

@@ -45,6 +45,9 @@ mod os {
     extern "system" {
         fn GetCurrentThread() -> *mut c_void;
         fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        fn SetProcessInformation(process: *mut c_void, class: i32, information: *const c_void, size: u32) -> i32;
         fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
         fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -53,6 +56,25 @@ mod os {
     pub fn raise_priority(level: i32) {
         // SAFETY: the pseudo handle of the calling thread is always valid.
         unsafe { SetThreadPriority(GetCurrentThread(), level) };
+    }
+
+    /// Programs that start must not hold up the USB threads, the driver's own included: the stick
+    /// overruns when no request waits for its samples. Also ask Windows not to slow this program
+    /// down to save power, as it does with programs whose windows are hidden.
+    pub fn prefer_this_process() {
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        const EXECUTION_SPEED: u32 = 1;
+        const IGNORE_TIMER_RESOLUTION: u32 = 4; // newer; refused by older Windows, hence two calls
+        // SAFETY: the pseudo handle is always valid and the structure (version, control mask, state
+        // mask) is only read. Failure leaves everything as it was.
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+            for mask in [EXECUTION_SPEED, EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION] {
+                let state = [1u32, mask, 0];
+                SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING, state.as_ptr().cast(), 12);
+            }
+        }
     }
 
     extern "system" fn on_console_event(event: u32) -> i32 {
@@ -117,6 +139,8 @@ mod os {
             }
         }
     }
+
+    pub fn prefer_this_process() {}
 
     extern "C" fn on_signal(_: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);

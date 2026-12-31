@@ -14,7 +14,7 @@ use crate::level::Meter;
 use crate::log::log;
 use crate::dsp::{Detector, Dsp, Plan, DC_GUARD_HZ, FEWEST_STEPS, SETTLED};
 use crate::ring::{Iq, Wait};
-use crate::stick::{lock, Stick};
+use crate::stick::{lock, Stick, Trouble};
 use crate::sys::{now_ns, sleep_until, stopping};
 use serde_json::{json, Value};
 use std::io;
@@ -323,6 +323,24 @@ impl Session {
                         self.set_mode(Mode::Idle);
                         continue;
                     }
+                    let trouble = if self.stick.is_unplugged() { Trouble::Replug } else { self.stick.trouble() };
+                    if let Trouble::Resting(until) = trouble {
+                        let seconds = ((until - now_ns()) as f64 / 1e9).ceil().max(1.0);
+                        let error = Error { text: format!("{error}. The stick is opened again in {seconds} s; this goes on by itself."), ..error };
+                        log!("{error}");
+                        self.send_error(&error);
+                        while now_ns() < until && self.wanted(generation) && !self.stick.is_unplugged() {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        continue;
+                    }
+                    if trouble == Trouble::KeepsStopping {
+                        let error = Error { text: format!("{error}. It opens but keeps stopping, maybe because the computer is too busy. Start the reception again to retry."), ..error };
+                        log!("{error}");
+                        self.send_error(&error);
+                        self.set_mode(Mode::Idle);
+                        continue;
+                    }
                     let advice = if self.stick.is_unplugged() { "Plug it in" } else { "Unplug the stick and plug it in" };
                     let error = Error { text: format!("{error}. {advice} again; then this goes on by itself."), ..error };
                     log!("{error}");
@@ -525,6 +543,7 @@ impl Session {
             if !self.stick.rested(|| self.goes_on(generation, sweep)) {
                 return Ok(true);
             }
+            self.stick.keep_running()?; // if this fails, no second try right away
             let number = match self.stick.sweep_start(&hz, sweep.capture as u32, settle) {
                 Ok(number) => number,
                 Err(e) if e.request => return refused(&e.text),

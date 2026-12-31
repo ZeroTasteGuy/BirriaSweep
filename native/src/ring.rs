@@ -9,6 +9,7 @@
 //! the gap turns out "overwritten" and is dropped too: no window can mix samples from both sides.
 
 use crate::sys::now_ns;
+use crate::watch::Watch;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -35,6 +36,8 @@ pub struct Ring {
     marks_in: AtomicU64,
     marks_out: AtomicU64,
     pub marks_lost: AtomicU64,
+    /// Notes delays, for the log.
+    pub watch: Watch,
 }
 
 #[derive(Default)]
@@ -158,6 +161,7 @@ impl Ring {
             marks_in: AtomicU64::new(0),
             marks_out: AtomicU64::new(0),
             marks_lost: AtomicU64::new(0),
+            watch: Watch::default(),
         }
     }
 
@@ -187,6 +191,7 @@ impl Ring {
     /// As for `write`.
     pub unsafe fn stream(&self, iq: *const i16, count: usize, first: u64) {
         let now = now_ns();
+        self.watch.arrived(now);
         if first != self.expected.load(Ordering::Relaxed) {
             self.gap();
         }
@@ -200,6 +205,7 @@ impl Ring {
     /// # Safety
     /// As for `write`.
     pub unsafe fn step(&self, iq: *const i16, count: usize, step: u32, retune_us: u32) {
+        self.watch.arrived(now_ns());
         let n = self.marks_in.load(Ordering::Relaxed);
         if n - self.marks_out.load(Ordering::Acquire) >= MARKS {
             self.marks_lost.fetch_add(1, Ordering::Relaxed); // the FFT thread is far behind
@@ -225,6 +231,7 @@ impl Ring {
     /// A new stream numbers its samples from 0 again. Call while no stream is running.
     pub fn restart(&self) {
         self.gap();
+        self.watch.restart();
         self.expected.store(0, Ordering::Relaxed);
     }
 
