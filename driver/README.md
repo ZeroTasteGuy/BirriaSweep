@@ -59,7 +59,7 @@ step with periodic signals such as Wi-Fi beacons.
 
 Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s the
 stick pauses its samples during a retune or gain change from the PC, because the control transfers
-would overrun it. The pause passes the emulator but is **not yet tested on a stick**.
+would overrun it. On a stick, 60 s of retunes twice a second and 48 gain changes ran without an overrun.
 
 Samples skipped in a pause are not reported to the caller, so discard what surrounds a retune.
 
