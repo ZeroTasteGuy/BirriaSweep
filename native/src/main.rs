@@ -36,7 +36,7 @@ BirriaSweep bridge: an MT7921AU Wi-Fi stick as a spectrum analyser in the browse
   --host ADDRESS         address to listen on (default 127.0.0.1, this computer only)
   --no-browser           don't open the page in the browser
   --allow-origin URL     also accept a page hosted at this origin, e.g. https://example.github.io
-  --rate 40|80           MS/s; 80 is experimental (70 MHz per sweep step) and can overrun
+  --rate 40|80           MS/s; 80 is experimental (45 MHz per sweep step) and can overrun
   --capture N            samples per sweep step, multiple of 2048 (default 16384; fewer = noisier)
   --settle-us N          microseconds discarded after each retune (default 250, at 80 MS/s 350, or 400
                          samples when the stick times the sweep); measure with --probe-settle

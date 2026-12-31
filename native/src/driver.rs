@@ -1,5 +1,6 @@
 //! BirriaSDR's C library, loaded at run time, behind the small interface the bridge needs.
 
+use crate::log::log;
 use crate::ring::Ring;
 use crate::sys;
 use libloading::Library;
