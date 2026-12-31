@@ -57,8 +57,12 @@ Gain and frequency changes return BUSY during a sweep: stop, change, start again
 stick pauses its samples during a retune or gain change from the PC, because the control transfers
 would overrun it. The pause passes the emulator but is **not yet tested on a stick**.
 
-Do not flood the stick with control reads while it streams at 80 MS/s. A test that did so without
-any pause between reads was followed by a stick that no longer opened.
+Samples skipped in a pause are not reported to the caller, so discard what surrounds a retune.
+
+The driver limits control transfers during a stream to 1000 a second on average, with bursts of
+256. A test that sent about 2900 a second at 80 MS/s was followed by a stick that no longer
+opened. The limit is a margin, not a measured threshold, and is also not yet tested on a stick.
+It slows down PC-timed sweeps at 80 MS/s; sweeps timed by the stick hardly use control transfers.
 
 `birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
 the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both

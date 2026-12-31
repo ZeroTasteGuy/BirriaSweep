@@ -957,7 +957,7 @@ index 0b15d19..6d3048e 100644
  }
  
 diff --git a/src/chips/mt7921_tune.c b/src/chips/mt7921_tune.c
-index 6315a8f..f9bbc25 100644
+index 6315a8f..4a0867b 100644
 --- a/src/chips/mt7921_tune.c
 +++ b/src/chips/mt7921_tune.c
 @@ -45,6 +45,9 @@
@@ -1042,7 +1042,7 @@ index 6315a8f..f9bbc25 100644
      BS_TRY(mt_rf_read(dev,MT_SYNTH_PORT,0xca8,&actual));
      return actual==(word&0x7fffffff) ? 0 : BIRRIASDR_ERROR_STATE;
  }
-@@ -249,7 +269,279 @@ int mt_set_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
+@@ -249,7 +269,301 @@ int mt_set_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
   * not make samples during either calibration valid, so the caller still stops
   * capture on failure. The staged center is committed by the common API only.
   */
@@ -1213,6 +1213,20 @@ index 6315a8f..f9bbc25 100644
 +    return fw_op(w, n, 0, 0, 0, 0);
 +}
 +
++/* After a sweep or pause the firmware resynchronises before the next packet, which can
++ * take until a stuck one has left. A hold requested before that would be wiped by it. */
++static int wait_resynchronised(birriasdr_dev_t *dev)
++{
++    uint64_t deadline = bs_now_ns() + UINT64_C(50000000);
++    uint32_t pending;
++    for (;;) {
++        BS_TRY(fw_mmio_read(dev, FW_CTRL + 88, &pending, 1));
++        if (!pending) return 0;
++        if (bs_now_ns() >= deadline) return BIRRIASDR_ERROR_TIMEOUT;
++        bs_sleep_us(200);
++    }
++}
++
 +/* Hold the stream, upload one script per step, then let the firmware loop over them. */
 +int mt_sweep_start(birriasdr_dev_t *dev, const uint64_t *hz, uint32_t count, uint32_t samples, uint32_t settle)
 +{
@@ -1222,6 +1236,8 @@ index 6315a8f..f9bbc25 100644
 +    if (magic != FW_MAGIC) return BIRRIASDR_ERROR_UNSUPPORTED;
 +    BS_TRY(fw_mmio_read(dev, FW_CTRL + 8, done, 2));
 +    if (done[0] != done[1]) return BIRRIASDR_ERROR_BUSY;
++    bs_pace_reserve(dev, 200);                   /* no waiting while the stream is held */
++    BS_TRY(wait_resynchronised(dev));
 +    params[0] = 5;                               /* hold: no samples while we upload */
 +    BS_TRY(fw_mmio_write(dev, FW_CTRL + 64, params, 1));
 +    BS_TRY(fw_mmio_write(dev, FW_CTRL + 48, &count, 1));
@@ -1257,13 +1273,17 @@ index 6315a8f..f9bbc25 100644
 +
 +/* At 80 MSps the ring holds 0.8 ms: control transfers of a retune or a gain
 + * change overrun it. Pause the samples meanwhile; they resume at the current
-+ * position. Nothing to do at other rates or without a running stream. */
++ * position. Nothing to do at other rates or without a running stream. The skipped
++ * samples are not reported, and a packet under way when the pause begins may hold newer
++ * samples than its position says: discard what surrounds a retune, as for settling. */
 +static bool hold_stream(birriasdr_dev_t *dev)
 +{
 +    uint32_t value;
-+    if (dev->rate != 80000000 || atomic_load(&dev->run_state) != BS_RUNNING || dev->sweep.active ||
++    if (dev->rate != 80000000 || !dev->control_ready || dev->sweep.active ||
 +        fw_mmio_read(dev, FW_CTRL, &value, 1) < 0 || value != FW_MAGIC)
 +        return false;
++    bs_pace_reserve(dev, 200);                   /* no waiting while the stream is held */
++    if (wait_resynchronised(dev) < 0) return false;
 +    value = 5;
 +    if (fw_mmio_write(dev, FW_CTRL + 64, &value, 1) < 0) return false;
 +    value = 1;
@@ -1296,6 +1316,7 @@ index 6315a8f..f9bbc25 100644
 +        if (bs_read32(dev, BS_MMIO, MT_MAILBOX + 28, &state) < 0 ||
 +            fw_mmio_read(dev, FW_CTRL + 8, sequence, 2) < 0) return;
 +        if (state != 1 && sequence[0] == sequence[1]) return;
++        bs_sleep_us(200);
 +    } while (bs_now_ns() < deadline);
 +}
 +
@@ -1315,6 +1336,7 @@ index 6315a8f..f9bbc25 100644
 +            mt_rf_forget();
 +            return 0;
 +        }
++        bs_sleep_us(200);
 +    } while (bs_now_ns() < deadline);
 +    return BIRRIASDR_ERROR_TIMEOUT;
 +}
@@ -1323,7 +1345,7 @@ index 6315a8f..f9bbc25 100644
  {
      int result;
      if (!(dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_TUNING) &&
-@@ -257,12 +549,34 @@ int mt_change_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
+@@ -257,12 +571,34 @@ int mt_change_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
          return BIRRIASDR_ERROR_UNSUPPORTED;
      if (dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_TUNING)
          BS_TRY(dev->backend->validate(frequency_hz,dev->rate,&dev->gain));
@@ -1501,7 +1523,7 @@ index de0f6bb..b7a5926 100644
 +    return result;
 +}
 diff --git a/src/internal.h b/src/internal.h
-index ace0f08..d4a34ea 100644
+index ace0f08..d8dc291 100644
 --- a/src/internal.h
 +++ b/src/internal.h
 @@ -42,6 +42,9 @@ struct bs_backend {
@@ -1514,7 +1536,15 @@ index ace0f08..d4a34ea 100644
      int (*change_frequency)(birriasdr_dev_t *, uint64_t frequency);
  };
  
-@@ -93,9 +96,27 @@ struct birriasdr_dev {
+@@ -66,6 +69,7 @@ struct birriasdr_dev {
+     const struct bs_backend *backend;
+     struct bs_io io;
+     atomic_uint run_state;
++    atomic_uint_fast64_t control_due;   /* pacing of control transfers, see bs_control */
+     /* Serializes whole register procedures, not individual USB transfers.
+      * Application callbacks and the USB event pump never hold this mutex.
+      */
+@@ -93,9 +97,27 @@ struct birriasdr_dev {
          bool filter_saved;
          uint32_t band_baseline[4];
          bool band_saved;
@@ -1542,7 +1572,7 @@ index ace0f08..d4a34ea 100644
      struct birriasdr_stream_stats stats;
      struct {
          uint64_t completions, bytes, last_ns, max_gap_ns;
-@@ -135,6 +156,10 @@ int bs_update32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
+@@ -135,7 +157,13 @@ int bs_update32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
  int bs_poll32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
                uint32_t mask, uint32_t expected, unsigned timeout_ms);
  uint64_t bs_now_ns(void);
@@ -1551,15 +1581,51 @@ index ace0f08..d4a34ea 100644
 +void mt_sweep_quiesce(birriasdr_dev_t *dev);
 +void bs_bench_control(birriasdr_dev_t *dev);
  void bs_sleep_us(unsigned microseconds);
++void bs_pace_control(birriasdr_dev_t *dev);
++void bs_pace_reserve(birriasdr_dev_t *dev, unsigned transfers);
  int bs_random32(uint32_t *value);
  bool bs_board_allowed(const struct bs_usb_id *id, uint32_t flags);
+ uint32_t bs_get_le32(const uint8_t *bytes);
 diff --git a/src/io.c b/src/io.c
-index 94664dc..e60ad7e 100644
+index 94664dc..93a03ac 100644
 --- a/src/io.c
 +++ b/src/io.c
-@@ -82,14 +82,18 @@ int bs_random32(uint32_t *value)
+@@ -81,15 +81,51 @@ int bs_random32(uint32_t *value)
+ #endif
  }
  
++/* While samples stream, control transfers compete with them on the stick. About 2900 a
++ * second for 1.3 s at 80 MS/s ended in a transfer that hung, and the stick did not open
++ * again. Allow bursts (loading a sweep takes about 110, a retune up to 150) but hold the
++ * average to 1000 a second, whatever the caller does. The limit is a margin, not a
++ * measured threshold. Start-up is not paced: nothing streams then.
++ */
++#define CONTROL_SPACING_NS UINT64_C(1000000)
++#define CONTROL_BURST_NS (UINT64_C(256) * CONTROL_SPACING_NS)
++
++/* Wait until `transfers` more fit into the burst; bs_control counts them. */
++void bs_pace_reserve(birriasdr_dev_t *dev, unsigned transfers)
++{
++    uint64_t due = atomic_load(&dev->control_due), now = bs_now_ns();
++    uint64_t need = transfers * CONTROL_SPACING_NS;
++    if (dev->stats.stage != BIRRIASDR_STAGE_STREAM || due <= now)
++        return;
++    if (due + need > now + CONTROL_BURST_NS)
++        bs_sleep_us((unsigned)((due + need - now - CONTROL_BURST_NS) / 1000u));
++}
++
++void bs_pace_control(birriasdr_dev_t *dev)
++{
++    uint_fast64_t due = atomic_load(&dev->control_due), next;
++    if (dev->stats.stage != BIRRIASDR_STAGE_STREAM)
++        return;
++    bs_pace_reserve(dev, 1);
++    do {
++        uint64_t now = bs_now_ns();
++        next = (due > now ? due : now) + CONTROL_SPACING_NS;
++    } while (!atomic_compare_exchange_weak(&dev->control_due, &due, next));
++}
++
  /* Dispatch one register read through the selected transport/test harness. */
 +unsigned long long bs_io_count;
 +
@@ -1576,7 +1642,7 @@ index 94664dc..e60ad7e 100644
      return dev->io.write32(dev->io.context, space, address, value);
  }
  
-@@ -110,13 +114,16 @@ int bs_update32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
+@@ -110,13 +146,16 @@ int bs_update32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
  int bs_poll32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address,
                uint32_t mask, uint32_t expected, unsigned timeout_ms)
  {
@@ -1648,10 +1714,21 @@ index 2680b67..db5338f 100644
          dev->stats.reset_error = dev->backend->reset(dev);
          dev->touched = dev->stats.reset_error != 0;
 diff --git a/src/usb.c b/src/usb.c
-index adae077..1a48e05 100644
+index adae077..2d794e0 100644
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -103,6 +103,53 @@ static int usb_write32(void *context, enum bs_space space, uint32_t address, uin
+@@ -64,7 +64,9 @@ int bs_usb_error(int error)
+ int bs_control(birriasdr_dev_t *dev, uint8_t type, uint8_t request,
+                uint16_t value, uint16_t index, uint8_t *data, uint16_t length)
+ {
+-    int result = libusb_control_transfer(dev->handle, type, request, value, index,
++    int result;
++    bs_pace_control(dev);
++    result = libusb_control_transfer(dev->handle, type, request, value, index,
+                                          data, length, 1000);
+     if (result < 0 && getenv("BIRRIASDR_TRACE_USB"))
+         fprintf(stderr, "USB control failed: type=%02x request=%02x value=%04x index=%04x length=%u libusb=%d\n",
+@@ -103,6 +105,53 @@ static int usb_write32(void *context, enum bs_space space, uint32_t address, uin
                         (uint16_t)address, bytes, sizeof(bytes));
  }
  
@@ -1762,3 +1839,45 @@ index e30f7e8..5613876 100644
      puts("Filter configuration, preservation, rollback and readback tests passed");
      return 0;
  }
+diff --git a/tests/test_usb_recovery.c b/tests/test_usb_recovery.c
+index 0be0027..ac916bd 100644
+--- a/tests/test_usb_recovery.c
++++ b/tests/test_usb_recovery.c
+@@ -54,8 +54,37 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *handle, unsigned char
+     return reply.result;
+ }
+ 
++int LIBUSB_CALL libusb_control_transfer(libusb_device_handle *handle, uint8_t type, uint8_t request,
++                                       uint16_t value, uint16_t index, unsigned char *data,
++                                       uint16_t length, unsigned timeout)
++{
++    (void)handle; (void)type; (void)request; (void)value; (void)index; (void)data; (void)timeout;
++    return length;
++}
++
++static unsigned milliseconds(birriasdr_dev_t *dev, unsigned transfers)
++{
++    uint8_t bytes[4] = {0};
++    uint64_t start = bs_now_ns();
++    while (transfers--)
++        CHECK(bs_control(dev, 0xdf, 0x63, 0x0204, 0x1000, bytes, 4) == 0);
++    return (unsigned)((bs_now_ns() - start) / 1000000u);
++}
++
++/* Back-to-back requests during a stream once left the stick unusable. */
++static void test_control_pacing(void)
++{
++    birriasdr_dev_t dev = {0};
++    dev.stats.stage = BIRRIASDR_STAGE_RF;
++    CHECK(milliseconds(&dev, 3000) < 200);      /* start-up is not slowed */
++    dev.stats.stage = BIRRIASDR_STAGE_STREAM;
++    CHECK(milliseconds(&dev, 200) < 100);       /* neither is loading one sweep */
++    CHECK(milliseconds(&dev, 1000) >= 850);     /* a flood is held to 1000 a second */
++}
++
+ int main(void)
+ {
++    test_control_pacing();
+     birriasdr_dev_t dev = {.ep_in = 0x81, .ep_command = 2, .ep_download = 3};
+     model.replies[0] = (struct response){0, 16384};
+     model.replies[1] = (struct response){LIBUSB_ERROR_TIMEOUT, 64};
