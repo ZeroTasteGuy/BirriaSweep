@@ -58,7 +58,7 @@ stick pauses its samples during a retune or gain change from the PC, because the
 would overrun it. The pause passes the emulator but is **not yet tested on a stick**.
 
 Do not flood the stick with control reads while it streams at 80 MS/s. A test that did so without
-any pause between reads left it unresponsive until it was replugged.
+any pause between reads was followed by a stick that no longer opened.
 
 `birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
 the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both
