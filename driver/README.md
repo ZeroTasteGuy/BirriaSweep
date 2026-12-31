@@ -26,7 +26,8 @@ The build scripts in `scripts/` do this for you.
 
 ## Switches
 
-The patch changes nothing unless these environment variables are set. The bridge sets all of
+Apart from the packet layout (see `BIRRIASDR_EXP_DMA` below), the pause and the transfer limit, the
+patch changes nothing unless these environment variables are set. The bridge sets all of
 them to `1` unless you set one yourself; an empty value switches it off, for example
 `set BIRRIASDR_FW_TUNE=` before starting.
 
@@ -37,6 +38,9 @@ them to `1` unless you set one yourself; an empty value switches it off, for exa
 | `BIRRIASDR_RF_BURST` | Write consecutive RF registers in one USB transfer. |
 | `BIRRIASDR_RF_NOPOLL` | Busy-poll the RF bridge without 1 ms sleeps. |
 | `BIRRIASDR_FAST_TUNE` | Skip reading back the PLL lock after a retune. Calibration still runs. |
+| `BIRRIASDR_EXP_DMA` | On by default, `0` switches it off: DMA lengths 48 + 8192 instead of 44 + 8196, as in luigifcruz/BirriaSDR 3b22772. |
+| `BIRRIASDR_EXP_FILTER` | Experiment, not set by the bridge: `4` or `12` sets up the rest of the 80 MHz filter with that capture tap. It did not weaken the ghosts. |
+| `BIRRIASDR_EXP_BAND` | Experiment, not set by the bridge: 6 GHz settings and the calibration result of every step. No failure in about 32,000 retunes from 5102 to 6182 MHz. |
 | `BIRRIASDR_TRACE_TUNE` | Print the time of every retune step to stderr (diagnostics). |
 
 ## Rebuilding the firmware
@@ -61,15 +65,16 @@ Samples skipped in a pause are not reported to the caller, so discard what surro
 
 The driver limits control transfers during a stream to 1000 a second on average, with bursts of
 256. A test that sent about 2900 a second at 80 MS/s was followed by a stick that no longer
-opened. The limit is a margin, not a measured threshold, and is also not yet tested on a stick.
-It slows down PC-timed sweeps at 80 MS/s; sweeps timed by the stick hardly use control transfers.
+opened. The limit is a margin, not a measured threshold. With it, a stick ran for 10 minutes
+at 65 sweeps/s over 5080-6185 MHz without a loss.
+It slows down PC-timed sweeps (40 MS/s, 5600-6000 MHz: about 34 to 39 a second instead of 60); sweeps timed by the stick hardly use control transfers.
 
 `birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
 the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both
 filters wide, a signal just outside a step shows up as a ghost 80 MHz away, only 12 dB weaker.
 
-Some packets arrive shifted by exactly 2 samples against their neighbours, with this patch and
-without it. A spectrum inside one packet (2048 samples) is not affected; a demodulator that runs
+With the old DMA lengths, 13.5 % of the 32-sample lines began with two repeated samples and were
+shifted by 2 samples; with the new ones it is 0.3 %. A spectrum inside one packet (2048 samples) is not affected; a demodulator that runs
 across packets has to tolerate the phase step.
 
 ## Building the firmware without a toolchain

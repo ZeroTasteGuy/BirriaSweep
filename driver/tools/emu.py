@@ -14,7 +14,7 @@ class Emu:
         s.r = [0] * 32; s.r[31] = 0x2040000; s.pc = 0; s.t = 0.0; s.mem = {}; s.n = 0
         s.dma_done = 0; s.dma_end = None; s.dma_desc = None; s.packets = []; s.on = None
         s.spi_busy = 0; s.spi_ctl = 0; s.rf = {}; s.spi_val = 0; s.lo = 0.0; s.cal_start = None; s.base = base
-        s.mem[0x2038360 + 4] = 0x1234; s.retunes = []
+        s.mem[0x2038360 + 4] = 0x1234; s.retunes = []; s.lengths = 44 << 16 | 1 << 14 | 8196
     def prod(s): return 0 if s.on is None else int((s.t - s.on) * s.rate)
     def load(s, a):
         if a == 0x89020068: return int(s.t) & M32
@@ -47,6 +47,7 @@ class Emu:
                 s.lo = s.t                                  # last RF write
         if a == 0x54000308 and v != s.dma_done:
             i = (v - 1) & 3; d = 0x2040000 + 16 * i; src = s.mem[d + 8]
+            assert s.mem[d + 4] == s.lengths and s.mem.get(s.mem[d] + 44) == 0, 'DMA lengths or trailer'
             assert 0xe0200000 <= src < 0xe0240000
             ring = (src - 0xe0200000) // 4; p = s.prod()
             pos = p - ((p - ring) % 65536)                  # newest ring content at that slot
@@ -140,4 +141,15 @@ if __name__ == '__main__':
             assert e.mem[C + 8] == e.mem[C + 12] and e.rf[1 << 13 | 0x240] == 0 and e.rf[1 << 13 | 0xce0] == 0, 'script left unfinished'
         e = Emu(**kw); e.mem[MB + 32] = 60; e.run(200); e.mem[MB + 60] = 1; e.run(400); start(e, n, K, settle)
         s = e.run(20000); assert s == 2 and len(e.packets) == 60, ('finite', s, len(e.packets))
+    if 'report_result:' in SRC.read_text(encoding='utf-8'):       # experiments: other DMA lengths, calibration result per step
+        e = Emu(rate=80); e.run(200); e.lengths = e.mem[C + 112] = 48 << 16 | 1 << 14 | 8192; e.rf[1 << 13 | 0xd74] = 0x1234abcd; e.mem[MB + 60] = 1; e.run(1000)
+        e.mem[C + 64] = 5; e.mem[C + 48] = 5; e.run(500)
+        for i in range(5):
+            script(e, i); k = next(k for k in range(40) if e.mem[C + 0x200 + 512 * i + 12 * k] >> 24 == 4) + 1; a = C + 0x200 + 512 * i
+            for j in range(3 * 41 - 1, 3 * k + 2, -1): e.mem[a + 4 * j] = e.mem.get(a + 4 * (j - 3), 0)
+            e.mem[a + 12 * k] = 5 << 24 | 1 << 13 | 0xd74
+        for k, v in ((52, 6 * 2048), (56, 8000), (64, 4)): e.mem[C + k] = v
+        k = len(e.packets); s = e.run(9000); assert s == 1, s; t = [p for p in e.packets[k:] if p['tag'] >> 31]
+        assert len(t) > 20 and all(p['us'] >> 16 == 0x1234 and 50 < (p['us'] & 0xffff) < 900 and not p['tag'] >> 16 & 0x7fff for p in t), 'calibration report'
+        print('experiments:', len(t), 'packets, script', t[-1]['us'] & 0xffff, 'us')
     print('all emulator checks passed')
