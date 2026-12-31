@@ -513,7 +513,7 @@ index 69745b5..9abc43b 100644
      .size _start, .-_start
  
 diff --git a/include/birriasdr.h b/include/birriasdr.h
-index efaf5e6..b1c6e03 100644
+index efaf5e6..4075a9d 100644
 --- a/include/birriasdr.h
 +++ b/include/birriasdr.h
 @@ -277,8 +277,9 @@ int birriasdr_get_tuner_gains(birriasdr_dev_t *dev, int *gains, size_t capacity)
@@ -532,7 +532,7 @@ index efaf5e6..b1c6e03 100644
   */
  int birriasdr_cancel_async(birriasdr_dev_t *dev);
  
-+/* Autonomous sweep (MT7921, >= 4 GHz, needs BIRRIASDR_OPEN_EXPERIMENTAL_TUNING).
++/* Autonomous sweep (MT7921, all steps below or all above 4 GHz, needs BIRRIASDR_OPEN_EXPERIMENTAL_TUNING).
 + * While birriasdr_read_async() runs, the device steps through hz[0..count-1] by
 + * itself, over and over. Each step is retuned, settle_samples are discarded and
 + * samples_per_step contiguous samples (multiple of 2048, at most 32768) are
@@ -1181,7 +1181,7 @@ index 0b15d19..6d3048e 100644
  }
  
 diff --git a/src/chips/mt7921_tune.c b/src/chips/mt7921_tune.c
-index 6315a8f..5ae36f3 100644
+index 6315a8f..49ecdc3 100644
 --- a/src/chips/mt7921_tune.c
 +++ b/src/chips/mt7921_tune.c
 @@ -45,6 +45,9 @@
@@ -1282,7 +1282,7 @@ index 6315a8f..5ae36f3 100644
      BS_TRY(mt_rf_read(dev,MT_SYNTH_PORT,0xca8,&actual));
      return actual==(word&0x7fffffff) ? 0 : BIRRIASDR_ERROR_STATE;
  }
-@@ -249,7 +282,306 @@ int mt_set_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
+@@ -249,7 +282,323 @@ int mt_set_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
   * not make samples during either calibration valid, so the caller still stops
   * capture on failure. The staged center is committed by the common API only.
   */
@@ -1304,22 +1304,40 @@ index 6315a8f..5ae36f3 100644
 +    return n + 3;
 +}
 +
++/* What a tuning needs besides the calibration sequence: retune_high() above 4 GHz,
++ * mt_tune_2g() with 20 fraction bits below. The rest of a script is the same. */
++#define HIGH_BAND_HZ UINT64_C(4000000000)
++static bool fw_plan(uint64_t hz, uint32_t *word, uint32_t *cycles, unsigned *code)
++{
++    static const unsigned boundaries[] = {4996,5196,5396,5596,5796,5996,6196,6396,6596,6796,6996,7126};
++    struct mt_2g_tuning plan;
++    *code = 0x14;
++    if (hz < HIGH_BAND_HZ) {
++        if (mt_plan_2g(hz, MT_RF_FRACTION_BITS, &plan) < 0) return false;
++        *word = plan.word;
++        *cycles = plan.calibration_cycles;
++        return true;
++    }
++    *word = 0x80000000u | (uint32_t)((hz * (UINT64_C(1) << 20) + 25000000) / 50000000);
++    *cycles = (uint32_t)(hz * 24 / 5000000) - 2;
++    for (unsigned i = 0; i < 12; ++i) if (hz / 1000000 < boundaries[i]) { *code = 0x18 + i; break; }
++    return true;
++}
++
 +/* Same sequence as retune_high() + run_calibration() + finish_calibration(). */
 +static size_t fw_script(uint32_t *w, uint64_t hz, uint32_t routing, uint32_t *word_out)
 +{
-+    uint64_t divider = (hz * (UINT64_C(1) << 20) + 25000000) / 50000000;
-+    uint32_t word = 0x80000000u | (uint32_t)divider;
-+    static const unsigned boundaries[] = {4996,5196,5396,5596,5796,5996,6196,6396,6596,6796,6996,7126};
-+    unsigned code = 0x14;
++    uint32_t word, cycles;
++    unsigned code;
 +    size_t n = 0;
-+    for (unsigned i = 0; i < 12; ++i) if (hz / 1000000 < boundaries[i]) { code = 0x18 + i; break; }
++    if (!fw_plan(hz, &word, &cycles, &code)) return 0;
 +    if (exp_band()) n = fw_op(w, n, 2, 0xc00, EXP_6G_BIT, hz >= EXP_6G_HZ ? EXP_6G_BIT : 0);
 +    n = fw_op(w, n, 2, 0x240, 0, 0xf0000000);
 +    n = fw_op(w, n, 2, 0x204, 0xc00000, 0xc00000);
 +    n = fw_op(w, n, 2, 0x21c, 0x60000, 0x60000);
 +    n = fw_op(w, n, 1, 0xcf8, 0x90, 0);
 +    n = fw_op(w, n, 1, 0xca8, word, 0);
-+    n = fw_op(w, n, 1, 0xcac, (uint32_t)(hz * 24 / 5000000) - 2, 0);
++    n = fw_op(w, n, 1, 0xcac, cycles, 0);
 +    n = fw_op(w, n, 2, 0xcb8, 0xffff0, code * 0x1010);
 +    n = fw_op(w, n, 2, 0xd20, 4, 0);
 +    n = fw_op(w, n, 2, 0xcc4, 0, 1u << 30);
@@ -1368,7 +1386,7 @@ index 6315a8f..5ae36f3 100644
 +    size_t n;
 +    if (!getenv("BIRRIASDR_FW_TUNE") || dev->mt7921.fw_off ||
 +        atomic_load(&dev->run_state) != BS_RUNNING ||
-+        !(dev->open_flags & BIRRIASDR_OPEN_EXPERIMENTAL_TUNING) || hz < UINT64_C(4000000000))
++        !(dev->open_flags & BIRRIASDR_OPEN_EXPERIMENTAL_TUNING))
 +        return FW_NOT_HANDLED;
 +    if (!dev->mt7921.fw_checked) {
 +        uint32_t magic;
@@ -1377,13 +1395,13 @@ index 6315a8f..5ae36f3 100644
 +        dev->mt7921.fw_off = magic != FW_MAGIC;
 +        if (dev->mt7921.fw_off) return FW_NOT_HANDLED;
 +    }
-+    BS_TRY(select_band(dev, true));
++    BS_TRY(select_band(dev, hz >= HIGH_BAND_HZ));
 +    if (!dev->mt7921.fw_routing_known) {
 +        BS_TRY(mt_rf_read(dev, MT_SYNTH_PORT, 0x240, &dev->mt7921.fw_routing));
 +        dev->mt7921.fw_routing_known = true;
 +    }
 +    n = fw_script(script, hz, dev->mt7921.fw_routing, &word);
-+    if (n > FW_SLOT_BYTES / 4) return FW_NOT_HANDLED;   /* never overrun a slot */
++    if (!n || n > FW_SLOT_BYTES / 4) return FW_NOT_HANDLED;   /* never overrun a slot */
 +    for (slot = 0; slot < dev->mt7921.fw_slots; ++slot)
 +        if (dev->mt7921.fw_slot_hz[slot] == hz) break;
 +    if (slot == dev->mt7921.fw_slots) {
@@ -1429,17 +1447,16 @@ index 6315a8f..5ae36f3 100644
 + * sequence, its wait and the result latch are the same. */
 +static size_t fw_sweep_script(uint32_t *w, uint64_t hz, uint64_t before, const uint32_t v[7], uint32_t routing)
 +{
-+    uint64_t divider = (hz * (UINT64_C(1) << 20) + 25000000) / 50000000;
-+    static const unsigned boundaries[] = {4996,5196,5396,5596,5796,5996,6196,6396,6596,6796,6996,7126};
++    uint32_t word, cycles;
 +    const uint32_t b29 = 1u << 29, b30 = 1u << 30, cc4 = v[5] & ~(b29 | b30);
-+    unsigned code = 0x14;
++    unsigned code;
 +    size_t n = 0;
-+    for (unsigned i = 0; i < 12; ++i) if (hz / 1000000 < boundaries[i]) { code = 0x18 + i; break; }
++    if (!fw_plan(hz, &word, &cycles, &code)) return 0;
 +    if (exp_band() && (before == 0 || (hz >= EXP_6G_HZ) != (before >= EXP_6G_HZ)))   /* only where the sweep crosses over */
 +        n = fw_op(w, n, 2, 0xc00, EXP_6G_BIT, hz >= EXP_6G_HZ ? EXP_6G_BIT : 0);
 +    n = fw_op(w, n, 1, 0x240, v[0] | 0xf0000000, 0);
-+    n = fw_op(w, n, 1, 0xca8, 0x80000000u | (uint32_t)divider, 0);
-+    n = fw_op(w, n, 1, 0xcac, (uint32_t)(hz * 24 / 5000000) - 2, 0);
++    n = fw_op(w, n, 1, 0xca8, word, 0);
++    n = fw_op(w, n, 1, 0xcac, cycles, 0);
 +    n = fw_op(w, n, 1, 0xcb8, (v[3] & ~0xffff0u) | code * 0x1010, 0);
 +    n = fw_op(w, n, 1, 0xd20, v[4] & ~4u, 0);
 +    n = fw_op(w, n, 1, 0xcc4, cc4 | b30, 0);
@@ -1486,7 +1503,7 @@ index 6315a8f..5ae36f3 100644
 +    params[0] = 5;                               /* hold: no samples while we upload */
 +    BS_TRY(fw_mmio_write(dev, FW_CTRL + 64, params, 1));
 +    BS_TRY(fw_mmio_write(dev, FW_CTRL + 48, &count, 1));
-+    BS_TRY(select_band(dev, true));
++    BS_TRY(select_band(dev, hz[0] >= HIGH_BAND_HZ));   /* all steps are in one band */
 +    if (!dev->mt7921.fw_routing_known) {
 +        BS_TRY(mt_rf_read(dev, MT_SYNTH_PORT, 0x240, &dev->mt7921.fw_routing));
 +        dev->mt7921.fw_routing_known = true;
@@ -1500,7 +1517,7 @@ index 6315a8f..5ae36f3 100644
 +    for (uint32_t i = 0; i < count; ++i) {
 +        size_t n = getenv("BIRRIASDR_SWEEP_RMW") ? fw_script(script, hz[i], dev->mt7921.fw_routing, words) :
 +                   fw_sweep_script(script, hz[i], i ? hz[i - 1] : 0, regs, dev->mt7921.fw_routing);
-+        if (n > FW_SLOT_BYTES / 4) return BIRRIASDR_ERROR_STATE;
++        if (!n || n > FW_SLOT_BYTES / 4) return BIRRIASDR_ERROR_STATE;
 +        BS_TRY(fw_mmio_write(dev, FW_SLOTS + i * FW_SLOT_BYTES, script, n));
 +        BS_TRY(fw_mmio_read(dev, FW_SLOTS + i * FW_SLOT_BYTES, words, 4));
 +        if (memcmp(words, script, sizeof(words))) return BIRRIASDR_ERROR_STATE;
@@ -1590,7 +1607,7 @@ index 6315a8f..5ae36f3 100644
  {
      int result;
      if (!(dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_TUNING) &&
-@@ -257,12 +589,34 @@ int mt_change_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
+@@ -257,12 +606,34 @@ int mt_change_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
          return BIRRIASDR_ERROR_UNSUPPORTED;
      if (dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_TUNING)
          BS_TRY(dev->backend->validate(frequency_hz,dev->rate,&dev->gain));
@@ -1627,7 +1644,7 @@ index 6315a8f..5ae36f3 100644
   * private entry bypasses public frequency qualification for controlled research.
   * Do not call it concurrently with any other operation on the device handle.
 diff --git a/src/device.c b/src/device.c
-index de0f6bb..b7a5926 100644
+index de0f6bb..2203956 100644
 --- a/src/device.c
 +++ b/src/device.c
 @@ -89,10 +89,16 @@ int birriasdr_open_ex(birriasdr_dev_t **out, uint32_t index, uint32_t flags)
@@ -1720,7 +1737,7 @@ index de0f6bb..b7a5926 100644
 +        result = BIRRIASDR_ERROR_BUSY;
 +    for (uint32_t i = 0; !result && i < count; ++i) {
 +        result = dev->backend->validate(hz[i], dev->rate, &dev->gain);
-+        if (!result && hz[i] < UINT64_C(4000000000)) result = BIRRIASDR_ERROR_UNSUPPORTED;
++        if (!result && (hz[i] < UINT64_C(4000000000)) != (hz[0] < UINT64_C(4000000000))) result = BIRRIASDR_ERROR_UNSUPPORTED;
 +    }
 +    if (!result && !dev->sweep.iq && !(dev->sweep.iq = malloc(32768 * 4)))
 +        result = BIRRIASDR_ERROR_NO_MEMORY;
@@ -2090,10 +2107,10 @@ index 384010d..7bfeecb 100644
      CHECK(birriasdr_set_tuner_bandwidth(&dev,40000000)==0);
 diff --git a/tests/test_experiments.c b/tests/test_experiments.c
 new file mode 100644
-index 0000000..c26a10c
+index 0000000..9fc75f4
 --- /dev/null
 +++ b/tests/test_experiments.c
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,114 @@
 +/* SPDX-License-Identifier: MIT
 + * The switchable experiments against a register model: nothing touches USB. */
 +#include "../src/chips/mt7921_tune.c"
@@ -2193,6 +2210,13 @@ index 0000000..c26a10c
 +    _putenv("BIRRIASDR_EXP_FILTER=4"); filter_run(4);
 +    _putenv("BIRRIASDR_EXP_FILTER=12"); filter_run(12);
 +    _putenv("BIRRIASDR_EXP_BAND=1");
++    n = fw_sweep_script(w, 2437000000, 2392000000, v, 0);                   /* 2.4 GHz: the words of mt_tune_2g() */
++    { struct mt_2g_tuning plan; CHECK(!mt_plan_2g(2437000000, 20, &plan));
++      for (size_t i = 0; i < n; i += 3) {
++          if ((w[i] & 0xfff) == 0xca8) CHECK(w[i + 1] == plan.word);
++          if ((w[i] & 0xfff) == 0xcac) CHECK(w[i + 1] == plan.calibration_cycles);
++          if ((w[i] & 0xfff) == 0xcb8) CHECK((w[i + 1] & 0xffff0) == 0x14 * 0x1010); }
++      CHECK(find(w, n, 1, 0xca8, NULL) == 1 && find(w, n, 1, 0xcac, NULL) == 1); }
 +    n = fw_sweep_script(w, 5930000000, 5885000000, v, 0);
 +    CHECK(find(w, n, 2, 0xc00, &b) == 1 && b == EXP_6G_BIT && find(w, n, 5, 0xd74, NULL) == 1);
 +    n = fw_sweep_script(w, 5975000000, 5930000000, v, 0); CHECK(!find(w, n, 2, 0xc00, NULL));

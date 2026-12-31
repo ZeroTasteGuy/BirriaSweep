@@ -33,7 +33,7 @@ them to `1` unless you set one yourself; an empty value switches it off, for exa
 
 | Variable | Effect |
 |---|---|
-| `BIRRIASDR_FW_TUNE` | Retune inside the stick's firmware (≥ 4 GHz, needs a running stream). This is the big speed-up. |
+| `BIRRIASDR_FW_TUNE` | Retune inside the stick's firmware (needs a running stream). This is the big speed-up. |
 | `BIRRIASDR_RF_SHADOW` | Don't rewrite RF registers that already hold the value. |
 | `BIRRIASDR_RF_BURST` | Write consecutive RF registers in one USB transfer. |
 | `BIRRIASDR_RF_NOPOLL` | Busy-poll the RF bridge without 1 ms sleeps. |
@@ -56,6 +56,15 @@ driver) let the stick step through up to 64 frequencies by itself. The PC sends 
 the sweep. Retune and settling samples are dropped on the stick, and each packet carries its
 step number in the event header. A small random delay per pass keeps the sweep from staying in
 step with periodic signals such as Wi-Fi beacons.
+
+All steps of a sweep must lie on the same side of 4 GHz: changing the band sets registers the
+scripts do not touch.
+
+Measured on one stick (MT7921AU, 80 MS/s, gain 1/4/0). The oscillator calibrates from 2172 to 2670 MHz and
+from 4244 to about 7600 MHz; outside, the calibration fails and nothing useful arrives. Within
+that, the input is most sensitive around 2390-2500 MHz (5 dB less at 2360, 9 dB less at 2540) and
+its noise shows up to about 6500 MHz. 2400-2490 MHz runs at about 800 sweeps/s. A 2.4 GHz Wi-Fi
+channel 1 appeared at 2412 MHz within 0.7 MHz at three tunings, its mirror image 32 dB down.
 
 Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s the
 stick pauses its samples during a retune or gain change from the PC, because the control transfers
