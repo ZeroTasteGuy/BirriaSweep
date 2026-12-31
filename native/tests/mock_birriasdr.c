@@ -102,6 +102,7 @@ int birriasdr_sweep_start(birriasdr_dev_t *d, const uint64_t *hz, uint32_t count
     d->count = count; d->samples = samples; d->settle = settle; d->step = cb; d->step_context = context;
     atomic_store(&d->sweeping, 1);
     pthread_mutex_unlock(&d->lock);
+    printf("mock: sweep from %.1f MHz\n", hz[0] / 1e6); fflush(stdout);
     return 0;
 }
 int birriasdr_sweep_stop(birriasdr_dev_t *d)

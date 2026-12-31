@@ -5,7 +5,7 @@ use crate::driver::{error, Driver, Gain, Result};
 use crate::log::log;
 use crate::ring::Ring;
 use crate::sys::{now_ns, stopping};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,6 +15,11 @@ const RESTARTS_PER_MINUTE: usize = 3;
 /// time-outs that can take a few seconds.
 const DYING_NS: i64 = 6_000_000_000;
 const SECOND: i64 = 1_000_000_000;
+/// Every command to the stick is a series of USB control transfers that compete with the samples;
+/// too many of them can hang it. Loading a sweep takes about 110 to 160, a gain change some dozens. The
+/// driver limits the rate too, but by letting its caller wait.
+const REST_AFTER_SWEEP_NS: i64 = SECOND / 4;
+const REST_AFTER_GAIN_NS: i64 = SECOND / 10;
 
 pub struct Stick {
     driver: Box<dyn Driver>,
@@ -29,6 +34,8 @@ pub struct Stick {
     pub restarts: AtomicU64,
     /// Number of the running stick-timed sweep, 0 for none.
     sweep: AtomicU64,
+    /// When the stick may get the next gain or sweep.
+    rest_until: AtomicI64,
 }
 
 struct Control {
@@ -75,6 +82,7 @@ impl Stick {
             use_sweep: AtomicBool::new(use_sweep),
             restarts: AtomicU64::new(0),
             sweep: AtomicU64::new(0),
+            rest_until: AtomicI64::new(0),
         }));
         let mut control = lock(&stick.control);
         let mut result = stick.start(&mut control);
@@ -241,6 +249,21 @@ impl Stick {
         }
     }
 
+    /// Wait until the stick has rested from the last gain or sweep. False if `wanted` ends first.
+    pub fn rested(&self, wanted: impl Fn() -> bool) -> bool {
+        while now_ns() < self.rest_until.load(Ordering::Acquire) {
+            if !wanted() {
+                return false;
+            }
+            pause();
+        }
+        wanted()
+    }
+
+    fn rest(&self, ns: i64) {
+        self.rest_until.fetch_max(now_ns() + ns, Ordering::AcqRel);
+    }
+
     /// Retune. Returns the position in the stream from which samples have the new frequency,
     /// apart from settling: samples still under way from before the retune lie ahead of it.
     pub fn tune(&'static self, hz: u64) -> Result<u64> {
@@ -265,23 +288,24 @@ impl Stick {
         let mut control = lock(&self.control);
         // The driver refuses gain changes while the stick sweeps: pause it around the change.
         let sweep = control.sweep.clone().filter(|_| !self.failed());
-        let number = self.sweep.load(Ordering::Acquire);
-        self.end_sweep(&mut control)?;
-        let result = self.controlled(&mut control, |d| d.set_gain(gain));
+        let paused = self.sweep.load(Ordering::Acquire);
+        let ended = self.halt_sweep(&mut control);
+        let result = ended.and_then(|_| self.controlled(&mut control, |d| d.set_gain(gain)));
+        self.rest(REST_AFTER_GAIN_NS);
         if result.is_ok() {
             control.gain = gain;
         }
-        if let Some((hz, samples, settle)) = sweep {
-            // If this fails, the sweep's own thread finds its number gone and starts over.
-            if self.begin_sweep(&mut control, &hz, samples, settle).is_ok() {
-                self.sweep.store(number, Ordering::Release);
-            }
-        }
+        // The number stays valid during the pause; otherwise the sweep's own thread would load the
+        // sweep a second time. If the sweep can't go on, that thread has to start over.
+        let resumed = sweep.is_some_and(|(hz, samples, settle)| self.begin_sweep(&mut control, &hz, samples, settle).is_ok());
+        self.sweep.store(if resumed { paused } else { 0 }, Ordering::Release);
         result
     }
 
     fn begin_sweep(&self, control: &mut Control, hz: &[u64], samples: u32, settle: u32) -> Result<()> {
-        self.driver.sweep_start(hz, samples, settle, self.ring)?;
+        let started = self.driver.sweep_start(hz, samples, settle, self.ring);
+        self.rest(REST_AFTER_SWEEP_NS);
+        started?;
         control.sweep = Some((hz.to_vec(), samples, settle));
         self.ring.reset_clock();
         Ok(())
@@ -289,6 +313,10 @@ impl Stick {
 
     fn end_sweep(&'static self, control: &mut Control) -> Result<()> {
         self.sweep.store(0, Ordering::Release);
+        self.halt_sweep(control)
+    }
+
+    fn halt_sweep(&'static self, control: &mut Control) -> Result<()> {
         if control.sweep.take().is_none() || self.failed() {
             return Ok(()); // a stream that ended took its sweep with it
         }

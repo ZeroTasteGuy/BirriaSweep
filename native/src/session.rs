@@ -9,7 +9,7 @@
 //! * `sweep_by_stick`: the stick steps through the list itself (birriasdr_sweep_start) and
 //!   delivers finished steps; this only processes them.
 
-use crate::driver::{bad_request, Error, Result};
+use crate::driver::{bad_request, Error, Gain, Result};
 use crate::log::log;
 use crate::dsp::{Detector, Dsp, Plan, DC_GUARD_HZ, FEWEST_STEPS, SETTLED};
 use crate::ring::{Iq, Wait};
@@ -167,6 +167,9 @@ struct Stats {
     passes: u32,
 }
 
+/// Pause before tuning again after lost samples: a computer that is too slow must not flood the stick.
+const LOST_PAUSE: Duration = Duration::from_millis(20);
+
 /// Steps on their way through USB and processing. Far less than the ring holds.
 const JOBS: usize = 16;
 
@@ -186,6 +189,8 @@ pub struct Session {
     /// Our stick-timed sweep (see Stick::sweep_start).
     sweep_number: AtomicU64,
     ended: AtomicBool,
+    /// The newest gain from the page that the stick doesn't have yet.
+    gain: Mutex<Option<Gain>>,
 }
 
 impl Session {
@@ -204,6 +209,7 @@ impl Session {
             stats: Mutex::default(),
             sweep_number: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            gain: Mutex::new(None),
         })
     }
 
@@ -221,7 +227,7 @@ impl Session {
             }
             Some("gain") => {
                 let code = |key: &str| Ok(number(key)?.clamp(0, 255) as u8);
-                self.stick.set_gain([code("lna")?, code("lpf")?, code("digital")?])?;
+                *lock(&self.gain) = Some([code("lna")?, code("lpf")?, code("digital")?]); // see set_gains
             }
             Some("freq") => self.centre.store(number("hz")?, Ordering::Relaxed),
             Some("rx") => {
@@ -289,6 +295,8 @@ impl Session {
         let session = self.clone();
         let worker = std::thread::Builder::new().name("fft".into()).spawn(move || session.process(inbox));
         let Ok(worker) = worker else { return };
+        let session = self.clone();
+        let gains = std::thread::Builder::new().name("gain".into()).spawn(move || session.set_gains());
         while self.sink.is_open() && !stopping() {
             let (generation, mode) = {
                 let mode = lock(&self.mode);
@@ -314,6 +322,26 @@ impl Session {
         }
         drop(jobs);
         let _ = worker.join();
+        let _ = gains.map(|g| g.join());
+    }
+
+    /// A dragged slider sends gains faster than the stick should get them: only the newest one
+    /// counts, and the stick rests in between.
+    fn set_gains(&self) {
+        let open = || self.sink.is_open() && !stopping();
+        while open() {
+            if lock(&self.gain).is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if !self.stick.rested(open) {
+                return;
+            }
+            let Some(gain) = lock(&self.gain).take() else { continue };
+            if let Err(error) = self.stick.set_gain(gain) {
+                self.send_error(&error);
+            }
+        }
     }
 
     fn sweep_or_watch(&self, generation: u64, sweep: &Arc<Sweep>, submit: &dyn Fn(Job)) -> Result<()> {
@@ -469,6 +497,10 @@ impl Session {
         // What goes wrong is usually an overrun: the stream dies, is revived, and the sweep starts
         // again. Only a stick that refuses or stays silent with a healthy stream is given up on.
         for _ in 0..3 {
+            // A dragged range starts sweeps quickly too; run() then comes back with the newest.
+            if !self.stick.rested(|| self.goes_on(generation, sweep)) {
+                return Ok(true);
+            }
             let number = match self.stick.sweep_start(&hz, sweep.capture as u32, settle) {
                 Ok(number) => number,
                 Err(e) if e.request => return refused(&e.text),
@@ -545,10 +577,14 @@ impl Session {
                         self.stick.check_up()?;
                         continue 'tune;
                     }
-                    Wait::Lost => continue 'tune,
+                    Wait::Lost => {
+                        std::thread::sleep(LOST_PAUSE);
+                        continue 'tune;
+                    }
                     Wait::Ready => {}
                 }
                 if !ring.copy(start, &mut iq) {
+                    std::thread::sleep(LOST_PAUSE);
                     continue 'tune;
                 }
                 let begun = now_ns();

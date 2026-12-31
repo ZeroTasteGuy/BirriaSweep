@@ -45,6 +45,8 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
 - **PC-timed sweep:** the bridge estimates from the arrival times when the stick has *captured* the
   last sample of a step and starts the next retune at that moment, up to one USB transfer (0.4 ms)
   before the samples arrive. `--scheduler host|stick` forces one of the two.
+- **Few commands to the stick.** Too many control transfers can hang it. While a slider is dragged,
+  only the newest gain or range is applied: at most 4 sweep loads or 10 gain changes a second.
 - **Overruns:** the stream is reopened at most three times a minute. Every window that touches the
   gap is dropped.
 - **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,

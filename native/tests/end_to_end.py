@@ -239,9 +239,44 @@ def mocked(name, env, expect, *args, seconds=3, steps=12):
     print(f'mock driver, {name}: {len(rows) / steps / seconds:.1f} sweeps/s, closed in {took:.2f} s')
 
 
+def dragged(name, *args):
+    """Sliders dragged at 100 messages/s: the stick gets few commands, and the newest one last."""
+    b = Bridge('--lib', mock, *args)
+    page = Page(b.port)
+    def drag(send, seconds=2):
+        since = len(b.lines)
+        with ThreadPoolExecutor(1) as reading:     # receive() waits while the sweep pauses
+            messages = reading.submit(page.collect, seconds + 1.5)
+            for i in range(seconds * 100):
+                send(i)
+                time.sleep(0.01)
+        rows = [m for m in messages.result() if isinstance(m, bytes)]
+        assert rows, name                          # it goes on afterwards
+        new = b.lines[since:]
+        return [l for l in new if 'mock: gain' in l], [l for l in new if 'mock: sweep' in l], rows
+    gain = lambda i: page.send(cmd='gain', lna=i % 4, lpf=4, digital=i // 20)
+    page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
+    page.collect(1)
+    gains, loads, _ = drag(gain)
+    stick = 'host' not in args
+    # Each gain change interrupts a stick-timed sweep once: one load per change, not two.
+    assert 5 <= len(gains) <= (12 if stick else 25) and len(loads) == (len(gains) if stick else 0), (name, gains, loads)
+    assert gains[-1].split()[-3:] == ['3', '4', '9'], gains
+    _, moved, rows = drag(lambda i: page.send(cmd='sweep', startMHz=5300 + i, stopMHz=5700 + i, fftSize=1024))
+    assert not stick or 5 <= len(moved) <= 12, moved
+    assert min(struct.unpack_from('<Q', r)[0] for r in rows[-12:]) == 5_499_000_000, name
+    page.send(cmd='freq', hz=5_800_000_000)
+    page.send(cmd='rx')
+    live, loads, _ = drag(gain)
+    assert 5 <= len(live) <= 25 and not loads and live[-1].split()[-3:] == ['3', '4', '9'], (name, live, loads)
+    b.stop()
+    print(f'dragged sliders, {name}: 200 gains became {len(gains)} in a sweep and {len(live)} in the live view, 200 ranges {len(moved)} sweeps')
+
+
 tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files]
 if mock:
-    tests += [lambda: mocked('stick-timed', {}, ['stick-timed']),
+    tests += [lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
+              lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),
               lambda: mocked('sweep refused', {'MOCK_SWEEP': 'fail'}, ['not usable', 'PC-timed']),
               lambda: mocked('sweep silent', {'MOCK_SWEEP': 'silent'}, ['no steps from the stick', 'PC-timed'], seconds=6),
