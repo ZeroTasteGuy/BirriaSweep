@@ -8,6 +8,7 @@
 mod driver;
 mod dsp;
 mod fake;
+mod level;
 mod log;
 mod ring;
 mod server;
