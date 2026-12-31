@@ -107,9 +107,9 @@ pub struct Dsp {
     previous: HashMap<i64, StepMemory>,
     /// Narrow view with the notch inside the range: what each of the two tunings (below, above)
     /// saw, row by row during its last turn, where the other one has its notch.
-    turns: [Vec<Vec<f32>>; 2],
-    /// Rows so far in the current turn.
-    turn_rows: usize,
+    turns: [Vec<Glimpse>; 2],
+    /// Where the search for the next one to show begins.
+    next_glimpse: usize,
     /// (centre, side, spectrum) of the previous live capture.
     live_last: Option<(i64, i64, Vec<Complex32>)>,
     live: Vec<Complex32>,
@@ -130,7 +130,7 @@ impl Dsp {
             flat: Flatness::new(flat_steps),
             previous: HashMap::new(),
             turns: Default::default(),
-            turn_rows: 0,
+            next_glimpse: 0,
             live_last: None,
             live: Vec::new(),
             live_join: 0.5,
@@ -261,14 +261,15 @@ impl Dsp {
     /// The narrow view begins a turn, tuned `shift` bins above its centre.
     pub fn new_turn(&mut self, shift: i64) {
         self.turns[(shift > 0) as usize].clear();
-        self.turn_rows = 0;
+        self.next_glimpse = 0;
     }
 
     /// One row of a range that fits in a single tuning. The filter shape is not learned here (a
     /// steady signal would never move out of its bins), only the one a wide sweep learned is used.
     ///
     /// The stick is tuned `shift` bins above `centre`. With a shift, two tunings take turns, and
-    /// the notch shows what the other one received there, row for row, in the turn before.
+    /// the notch shows what the other one received there in the turn before: a row that was as loud
+    /// right beside the notch as this one, so that packets go on and off there with the rest.
     pub fn watch_row(&mut self, plan: &Plan, iq: &[Iq], centre: f64, shift: i64, detector: Detector) -> &[u8] {
         self.spectrum(plan, iq, detector);
         self.flat.select(plan.fft_size);
@@ -281,15 +282,23 @@ impl Dsp {
             middle.saturating_sub(guard)..(middle + guard + 1).min(keep)
         };
         let (hidden, side) = (notch(shift), (shift > 0) as usize);
+        // The bins on both sides of a notch, as far as the middle between the two notches.
+        let beside = |row: &[f32], notch: &std::ops::Range<usize>| {
+            let width = (plan.shift as usize).saturating_sub(guard + 1).max(1);
+            let (below, above) = (&row[notch.start.saturating_sub(width)..notch.start], &row[notch.end..(notch.end + width).min(keep)]);
+            below.iter().chain(above).sum::<f32>() / (below.len() + above.len()).max(1) as f32
+        };
         let seen = &self.turns[1 - side];
         if shift != 0 && !seen.is_empty() {
-            row[hidden].copy_from_slice(&seen[self.turn_rows % seen.len()]);
+            let i = best_fit(seen, beside(row, &hidden), self.next_glimpse);
+            self.next_glimpse = i + 1;
+            row[hidden].copy_from_slice(&seen[i].bins);
         } else {
             interpolate(row, hidden.start.saturating_sub(1), hidden.end.min(keep - 1));
         }
         if shift != 0 {
-            self.turns[side].push(row[notch(-shift)].to_vec());
-            self.turn_rows += 1;
+            let other = notch(-shift);
+            self.turns[side].push(Glimpse { beside: beside(row, &other), bins: row[other].to_vec() });
         }
         self.start_message((centre - (keep / 2) as f64 * plan.bin_hz).round_ties_even() as i64);
         Self::push_row(&mut self.message, &self.db[lo..lo + keep]);
@@ -360,6 +369,30 @@ impl Dsp {
 }
 
 /// Straight line between bins a and b, which stay as they are.
+/// What one row showed where the other tuning has its notch.
+struct Glimpse {
+    /// Mean level right beside it, in dB.
+    beside: f32,
+    bins: Vec<f32>,
+}
+
+/// The first one from `from` on, going round, whose surroundings were as loud as `level`; if none
+/// was, the closest. Taking them in turn keeps the noise from repeating.
+fn best_fit(seen: &[Glimpse], level: f32, from: usize) -> usize {
+    const SAME_DB: f32 = 1.0;
+    let mut best = (f32::INFINITY, 0);
+    for i in (0..seen.len()).map(|k| (from + k) % seen.len()) {
+        let off = (seen[i].beside - level).abs();
+        if off < SAME_DB {
+            return i;
+        }
+        if off < best.0 {
+            best = (off, i);
+        }
+    }
+    best.1
+}
+
 fn interpolate(row: &mut [f32], a: usize, b: usize) {
     let (from, to) = (row[a], row[b]);
     for i in a + 1..b {

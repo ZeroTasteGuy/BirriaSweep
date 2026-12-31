@@ -278,13 +278,20 @@ def narrow(rate):
         rest[max(0, b - 60):b + 61] = False
     extra = lines[6:, rest].max() - floor_level(rate)
     assert extra < 4, extra
-    quiet, packet = Air(rate), Air(rate, bands=[(centre, 23.4e6, -80)])
-    lines, first = rows(lambda i: packet if i % 6 in (2, 3) else quiet)
+    # Irregular packets, so that those of one turn don't line up with those of the turn before. The
+    # signal has a real dip at the channel's centre, which must show in every packet.
+    quiet = Air(rate)
+    packet = Air(rate, bands=[(centre - 5.95e6, 11.5e6, -80), (centre + 5.95e6, 11.5e6, -80)])
+    on = np.random.default_rng(5).random(400) < 0.35
+    lines, first = rows(lambda i: packet if on[i] else quiet, per_turn=20)
     inside = slice(at(centre - 11e6, first), at(centre + 11e6, first))
-    for i in range(6, len(lines)):
-        share = (lines[i, inside] > (floor_level(rate) - 80) / 2).mean()
-        assert share > 0.98 if i % 6 in (2, 3) else share < 0.02, (i, share)
-    return '30 MHz range: 23.4 MHz packets show whole and only while they are on, tones once and also in the notch'
+    for i in range(20, len(lines)):
+        loud = lines[i] > (floor_level(rate) - 80) / 2
+        dip = slice(at(centre - 0.1e6, first), at(centre + 0.1e6, first) + 1)
+        assert not loud[dip].any(), (i, 'the dip is filled')
+        share = loud[inside].mean()
+        assert share > 0.96 if on[i] else share < 0.02, (i, share)   # the dip is 1.8%
+    return '30 MHz range: 23.4 MHz packets show whole, with their dip at the centre, and only while they are on, tones once and also in the notch'
 
 
 race = [(5658e6 + 37e6 * i, 20e6, -80) for i in range(8)]

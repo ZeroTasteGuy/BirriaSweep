@@ -379,7 +379,8 @@ def narrow(rate, stop):
     assert (len(rows[0]) - 8) // 4 * 19531.25 + first >= stop * 1e6 and first <= 5_785_000_000
     # Counting here depends on when this process gets to read; the bridge's own count over 2 s doesn't.
     assert 0.97 * 610.4 < sent < 620 and abs(page.rates[-1]['rowsPerSecond'] - sent) < 12, (sent, page.rates)
-    assert all(0.985 * 610.4 < r['rowsPerSecond'] < 620 for r in page.rates[-3:]), page.rates
+    # The median: a loss that grows with every retune lowers them all, a busy test computer only one.
+    assert 0.985 * 610.4 < sorted(r['rowsPerSecond'] for r in page.rates[-5:])[2] < 620, page.rates
     line = [max(v) for v in zip(*(levels(r) for r in rows[-100:]))]
     if stop > 5806:
         peak = max(range(len(line)), key=line.__getitem__)
