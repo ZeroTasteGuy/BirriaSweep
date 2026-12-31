@@ -49,6 +49,8 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
   only the newest gain or range is applied: at most 4 sweep loads or 10 gain changes a second.
 - **Overruns:** the stream is reopened at most three times a minute. Every window that touches the
   gap is dropped.
+- **Hung or unplugged stick:** after two failed starts the bridge leaves the stick alone and tells the
+  page to plug it in again. It then carries on with the same view by itself.
 - **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,
   down to about 60 per second (`--max-sweeps`, 0 = send all). Peak-hold raises the noise floor
   slightly; the bench always counts and reports every sweep.
@@ -93,6 +95,11 @@ shows how long after a PC-timed retune the samples are disturbed; `--settle-us` 
     python tests/known_signals.py            # known signals: place, level, seams, notch, bursts
     python tests/compare_with_python.py      # same samples through both bridges
     python tests/end_to_end.py target/release/birria-bridge [MOCK_DRIVER_DIR]
+    python tests/soak.py target/release/birria-bridge [MOCK_DRIVER_DIR] --minutes 70 -- --rate 80
+
+The mock driver (`tests/mock_birriasdr.c`) has the real one's limit of 1000 control transfers a second.
+With it a PC-timed sweep reaches only about 200 steps a second, because each retune takes about five
+transfers. Sweeps timed by the stick are not affected.
 
 `--fake` runs everything against a synthetic stick in real time. While "retuning" it delivers loud
 garbage, so a wrongly timed window is visible at once.

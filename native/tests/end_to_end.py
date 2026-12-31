@@ -273,9 +273,45 @@ def dragged(name, *args):
     print(f'dragged sliders, {name}: 200 gains became {len(gains)} in a sweep and {len(live)} in the live view, 200 ranges {len(moved)} sweeps')
 
 
+def broken(fault, *args):
+    """A stick that hangs or is pulled out: one clear message, and after plugging it in again it goes on."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'fault')
+        def set_fault(word):
+            with open(path, 'w') as f: f.write(word)
+        set_fault('ok')
+        b = Bridge('--lib', mock, *args, env={'MOCK_FAULT': path})
+        page = Page(b.port)
+        page.s.settimeout(25)
+        for command in ({'cmd': 'sweep', 'startMHz': 5600, 'stopMHz': 6000}, {'cmd': 'rx'}):
+            page.send(**command)
+            assert len(page.collect(1)) > 10
+            set_fault(fault)
+            begun = time.time()
+            while not isinstance(m := page.receive(), dict): pass
+            told = time.time() - begun
+            assert m['type'] == 'error' and ('Plug it in' if fault == 'gone' else 'Unplug the stick') in m['message'], m
+            page.send(cmd='gain', lna=2, lpf=4, digital=0)     # must neither fail nor touch the stick
+            time.sleep(2)
+            if fault == 'hang':
+                set_fault('gone')
+                time.sleep(1)
+            opened = sum('mock: open' in l for l in b.lines)
+            set_fault('ok')
+            begun = time.time()
+            assert isinstance(page.receive(), bytes)           # and no second message
+            back = time.time() - begun
+            assert len([m for m in page.collect(1) if isinstance(m, bytes)]) > 10
+            assert sum('mock: open' in l for l in b.lines) == opened + 1, b.lines
+        out, _ = b.stop()
+        assert 'mock: gain 2 4 0' in out
+        print(f'stick {fault}{" " + " ".join(args) if args else ""}: told after {told:.1f} s, goes on {back:.1f} s after the replug')
+
+
 tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files]
 if mock:
-    tests += [lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
+    tests += [lambda: broken('gone'), lambda: broken('hang'), lambda: broken('gone', '--scheduler', 'host'), lambda: broken('hang', '--rate', '80'),
+              lambda: dragged('stick-timed'), lambda: dragged('PC-timed', '--scheduler', 'host'),
               lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),
               lambda: mocked('sweep refused', {'MOCK_SWEEP': 'fail'}, ['not usable', 'PC-timed']),

@@ -170,6 +170,7 @@ impl Stick {
     /// Reopen the device at the same frequency and gain if the stream has stopped. The stick
     /// sometimes overruns (firmware state 9); this brings it back, at most three times a minute.
     fn revive(&'static self, control: &mut Control) -> Result<()> {
+        let mut failed_starts = 0;
         loop {
             if control.closed || stopping() {
                 return Err(error("the bridge is shutting down"));
@@ -183,6 +184,9 @@ impl Stick {
             if control.recent.len() >= RESTARTS_PER_MINUTE {
                 return Err(error(format!("stream stopped: {why} (already restarted {RESTARTS_PER_MINUTE} times this minute)")));
             }
+            if failed_starts == 2 {
+                return Err(error(format!("the stick doesn't start: {why}"))); // more tries only strain a stick that hangs
+            }
             control.recent.push(now);
             log!("stream stopped: {why}");
             if let Err(e) = self.stop(control, 15 * SECOND) {
@@ -190,6 +194,10 @@ impl Stick {
                     return Err(e);
                 }
                 log!("closing the stick reported: {e}"); // a fresh open may still work
+            }
+            if self.is_unplugged() {
+                control.silent = true;
+                return Err(error("the stick is unplugged"));
             }
             match self.start(control) {
                 Ok(()) => {
@@ -199,13 +207,58 @@ impl Stick {
                 Err(e) => {
                     *lock(&self.ended) = Some(e.text);
                     control.silent = true;
+                    failed_starts += 1;
                 }
             }
         }
     }
 
-    pub fn ensure_stream(&'static self) -> Result<()> {
-        self.revive(&mut lock(&self.control))
+    /// Whether the stream has ended and couldn't be brought back.
+    pub fn is_down(&self) -> bool {
+        let control = lock(&self.control);
+        self.down(&control)
+    }
+
+    fn down(&self, control: &Control) -> bool {
+        self.failed() || control.silent || control.reader.is_none()
+    }
+
+    pub fn is_unplugged(&self) -> bool {
+        self.driver.present() == Some(false)
+    }
+
+    /// A stick that is gone or hangs comes back only by plugging it in again. Close it and wait
+    /// for that without sending it anything. False if `wanted` ends first.
+    pub fn wait_for_replug(&self, wanted: impl Fn() -> bool) -> bool {
+        let mut gone = false;
+        while wanted() {
+            {
+                let mut control = lock(&self.control);
+                if !self.down(&control) {
+                    return true;
+                }
+                match self.stop(&mut control, 15 * SECOND) {
+                    Err(e) if control.reader.is_some() => log!("{e}"),
+                    _ => match self.driver.present() {
+                        None => return false,
+                        Some(false) if !gone => {
+                            gone = true;
+                            log!("the stick is unplugged; waiting for it");
+                        }
+                        Some(true) if gone => {
+                            log!("the stick is back");
+                            control.recent.clear();
+                            drop(control);
+                            std::thread::sleep(Duration::from_secs(1)); // Windows still sets it up
+                            return wanted();
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        false
     }
 
     /// After something went wrong: find out whether the stream is dying. Returns true if it was
@@ -286,6 +339,10 @@ impl Stick {
 
     pub fn set_gain(&'static self, gain: Gain) -> Result<()> {
         let mut control = lock(&self.control);
+        if self.down(&control) {
+            control.gain = [gain[0].min(3), gain[1].min(8), gain[2].min(12)]; // it starts with this one
+            return Ok(());
+        }
         // The driver refuses gain changes while the stick sweeps: pause it around the change.
         let sweep = control.sweep.clone().filter(|_| !self.failed());
         let paused = self.sweep.load(Ordering::Acquire);

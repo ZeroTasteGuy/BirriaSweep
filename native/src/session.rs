@@ -230,10 +230,7 @@ impl Session {
                 *lock(&self.gain) = Some([code("lna")?, code("lpf")?, code("digital")?]); // see set_gains
             }
             Some("freq") => self.centre.store(number("hz")?, Ordering::Relaxed),
-            Some("rx") => {
-                self.stick.ensure_stream()?;
-                self.set_mode(Mode::Live);
-            }
+            Some("rx") => self.set_mode(Mode::Live),
             Some("sweep") => {
                 let (start, stop) = (number("startMHz")?, number("stopMHz")?);
                 let fft = if message.get("fftSize").is_some() { number("fftSize")? } else { 1024 };
@@ -250,7 +247,6 @@ impl Session {
             return Err(bad_request(format!("invalid sweep range {start_mhz}-{stop_mhz} MHz")));
         }
         let sweep = self.plan(start_mhz, stop_mhz, fft_size.clamp(16, 4096) as usize, false);
-        self.stick.ensure_stream()?;
         self.set_mode(Mode::Sweep(Arc::new(sweep)));
         Ok(())
     }
@@ -314,9 +310,19 @@ impl Session {
             };
             if let Err(error) = result {
                 if self.wanted(generation) {
+                    if !self.stick.is_down() {
+                        log!("{error}");
+                        self.send_error(&error);
+                        self.set_mode(Mode::Idle);
+                        continue;
+                    }
+                    let advice = if self.stick.is_unplugged() { "Plug it in" } else { "Unplug the stick and plug it in" };
+                    let error = Error { text: format!("{error}. {advice} again; then this goes on by itself."), ..error };
                     log!("{error}");
                     self.send_error(&error);
-                    self.set_mode(Mode::Idle);
+                    if !self.stick.wait_for_replug(|| self.wanted(generation)) && self.wanted(generation) {
+                        self.set_mode(Mode::Idle);
+                    }
                 }
             }
         }

@@ -44,6 +44,10 @@ pub trait Driver: Send + Sync {
     /// Returns when the new frequency is set.
     fn tune(&self, hz: u64) -> Result<()>;
     fn set_gain(&self, gain: Gain) -> Result<()>;
+    /// Whether a stick is plugged in; None if the driver can't tell. Sends nothing to it.
+    fn present(&self) -> Option<bool> {
+        None
+    }
     /// Whether the stick can step through a frequency list by itself.
     fn can_sweep(&self) -> bool;
     fn sweep_start(&self, hz: &[u64], samples: u32, settle: u32, ring: &'static Ring) -> Result<()>;
@@ -80,6 +84,7 @@ struct Api {
     read_async: unsafe extern "C" fn(Dev, StreamCallback, *mut c_void, u32, u32) -> c_int,
     cancel_async: unsafe extern "C" fn(Dev) -> c_int,
     get_stream_stats: unsafe extern "C" fn(Dev, *mut StreamStats) -> c_int,
+    get_device_count: Option<unsafe extern "C" fn() -> c_int>,
     strerror: unsafe extern "C" fn(c_int) -> *const c_char,
     sweep: Option<(SweepStart, unsafe extern "C" fn(Dev) -> c_int)>,
     _library: Library,
@@ -141,6 +146,7 @@ impl Native {
                 read_async: symbol!("read_async"),
                 cancel_async: symbol!("cancel_async"),
                 get_stream_stats: symbol!("get_stream_stats"),
+                get_device_count: lib.get(b"birriasdr_get_device_count\0").ok().map(|f| *f),
                 strerror: symbol!("strerror"),
                 sweep,
                 _library: lib,
@@ -272,6 +278,11 @@ impl Driver for Native {
     fn set_gain(&self, gain: Gain) -> Result<()> {
         // SAFETY: allowed during a stream; Gain has the layout of struct birriasdr_gain.
         self.check(unsafe { (self.api.set_gain_codes)(self.dev()?, &gain) })
+    }
+
+    fn present(&self) -> Option<bool> {
+        // SAFETY: only lists the USB devices, without talking to them.
+        self.api.get_device_count.map(|count| unsafe { count() } != 0)
     }
 
     fn can_sweep(&self) -> bool {
