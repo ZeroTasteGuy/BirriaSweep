@@ -125,6 +125,13 @@ if __name__ == '__main__':
             e.run(137 * (q + 1)); e.mem[C + 48] = 0; s = e.run(1500); assert s == 1, ('after stop', s)
             assert e.packets[-1]['tag'] == 0 and e.mem[C + 8] == e.mem[C + 12]
             start(e, n, K, settle); s = e.run(5000); assert s == 1, ('restart', s)
+        for q in range(3):                                   # pause, retune by doorbell, go on: plain samples, none in between
+            e.mem[C + 48] = 0; e.run(1500); usual = e.dma_us; e.dma_us = 1800 if q else usual   # a packet stuck behind control transfers
+            e.run(60); e.mem[C + 64] = 5; e.mem[C + 48] = 1; e.run(100); k = len(e.packets)
+            script(e, 0); e.mem[C + 4] = C + 0x200; e.mem[C + 8] += 1; s = e.run(2500 + 333 * q); assert s == 1, ('paused', s)
+            assert e.mem[C + 8] == e.mem[C + 12] and len(e.packets) - k <= 1, 'retune while paused'; e.dma_us = usual
+            e.mem[C + 48] = 0; s = e.run(1500); assert s == 1 and len(e.packets) > k + 5, ('resumed', s)
+            p = e.packets[k + 1:]; assert not any(x['tag'] or x['stale'] for x in p) and all(y['seq'] == x['seq'] + 1 and y['pos'] - x['pos'] == 2048 for x, y in zip(p, p[1:])), 'plain after pause'
         e.mem[MB + 36] = 1; s = e.run(3000); assert s == 3 and e.mem[MB + 40] == e.mem[MB + 44] == len(e.packets), (s, e.mem[MB + 40], e.mem[MB + 44], len(e.packets))
         for w in range(12):                                  # stop anywhere inside a step; the RF script must still finish
             e = Emu(**kw); e.run(200); e.mem[MB + 60] = 1; e.run(400); start(e, n, K, settle); e.run(300 + 41 * w); e.mem[C + 48] = 0 if w % 2 else n

@@ -53,8 +53,12 @@ the sweep. Retune and settling samples are dropped on the stick, and each packet
 step number in the event header. A small random delay per pass keeps the sweep from staying in
 step with periodic signals such as Wi-Fi beacons.
 
-Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s,
-start the sweep soon after the stream, because retuning from the PC can overrun it.
+Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s the
+stick pauses its samples during a retune or gain change from the PC, because the control transfers
+would overrun it. The pause passes the emulator but is **not yet tested on a stick**.
+
+Do not flood the stick with control reads while it streams at 80 MS/s. A test that did so without
+any pause between reads left it unresponsive until it was replugged.
 
 `birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
 the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both
