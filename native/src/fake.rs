@@ -5,7 +5,7 @@
 //! The garbage is loud on purpose: a window that starts too early or ends too late shows up as a
 //! raised noise floor.
 
-use crate::driver::{Driver, Error, Gain, Result};
+use crate::driver::{bad_request, error, Driver, Gain, Result};
 use crate::ring::{Iq, Ring};
 use crate::sys::{now_ns, sleep_until};
 use rustfft::{num_complex::Complex32, FftPlanner};
@@ -156,7 +156,7 @@ impl Driver for Fake {
         let (mut iq, mut step) = (vec![[0i16; 2]; transfer], Vec::new());
         while !self.cancel.load(Ordering::SeqCst) {
             if self.overrun_after_ms.is_some_and(|ms| now_ns() - started > ms as i64 * 1_000_000) {
-                return Err(Error("fake overrun (firmware state 9)".into()));
+                return Err(error("fake overrun (firmware state 9)"));
             }
             if self.run_step(ring, &mut t, &mut index, &mut step) {
                 continue;
@@ -185,7 +185,7 @@ impl Driver for Fake {
 
     fn tune(&self, hz: u64) -> Result<()> {
         if !(4_000_000_000..=8_000_000_000).contains(&hz) {
-            return Err(Error("fake: frequency not supported".into()));
+            return Err(bad_request("fake: frequency not supported"));
         }
         self.set_gain([0; 3])?; // refused at the same times
         let start = now_ns();
@@ -203,7 +203,7 @@ impl Driver for Fake {
 
     fn set_gain(&self, _: Gain) -> Result<()> {
         if self.state.lock().unwrap().sweep.is_some() {
-            return Err(Error("fake: busy sweeping".into()));
+            return Err(error("fake: busy sweeping"));
         }
         Ok(())
     }
@@ -214,7 +214,7 @@ impl Driver for Fake {
 
     fn sweep_start(&self, hz: &[u64], samples: u32, settle: u32, _: &'static Ring) -> Result<()> {
         if hz.is_empty() || hz.len() > 64 || samples > 32768 || !(256..=32768).contains(&settle) {
-            return Err(Error("fake: invalid sweep".into()));
+            return Err(bad_request("fake: invalid sweep"));
         }
         self.state.lock().unwrap().sweep = Some((hz.to_vec(), samples, settle));
         Ok(())

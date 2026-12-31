@@ -1,6 +1,7 @@
 //! One port for both jobs: plain HTTP requests get the page's files, a WebSocket upgrade gets the
 //! stick. Only one page uses the stick at a time; a new one replaces the old.
 
+use crate::log::log;
 use crate::session::{Config, Session, Sink};
 use crate::stick::{lock, Stick};
 use crate::sys::{stopping, SHUTDOWN};
@@ -51,8 +52,10 @@ impl Server {
         let mut current = lock(&self.current);
         if let Some((ws, session)) = current.take() {
             ws.close();
-            for _ in 0..300 {
-                if session.has_ended() {
+            // Two sessions must never drive the stick together, and a restart of the stream that
+            // is under way takes some seconds. At the end nobody follows, so don't wait.
+            for _ in 0..3000 {
+                if session.has_ended() || stopping() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -106,7 +109,7 @@ impl Server {
         let origin = header("origin");
         if let Some(key) = header("sec-websocket-key") {
             if !self.origin_allowed(origin) {
-                println!("refused a connection from {} (see --allow-origin)", origin.unwrap_or("?"));
+                log!("refused a connection from {} (see --allow-origin)", origin.unwrap_or("?"));
                 return stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
             stream.set_read_timeout(None)?;
@@ -137,7 +140,7 @@ impl Server {
         let ws = Arc::new(WebSocket { stream, out: Mutex::default(), open: AtomicBool::new(true) });
         let session = Session::new(self.stick, self.config.clone(), ws.clone());
         self.replace(Some((ws.clone(), session.clone())));
-        println!("page connected");
+        log!("page connected");
         let mut reader = io::Cursor::new(early).chain(reader);
         while let Ok(Some(text)) = ws.receive(&mut reader) {
             if let Err(e) = session.command(&text) {
@@ -145,7 +148,7 @@ impl Server {
             }
         }
         ws.close();
-        println!("page disconnected");
+        log!("page disconnected");
     }
 
     fn send_file(&self, stream: &mut TcpStream, target: &str, head_only: bool) -> io::Result<()> {

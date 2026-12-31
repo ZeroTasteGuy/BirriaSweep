@@ -8,6 +8,7 @@
 mod driver;
 mod dsp;
 mod fake;
+mod log;
 mod ring;
 mod server;
 mod session;
@@ -15,7 +16,8 @@ mod stick;
 mod sys;
 mod tools;
 
-use driver::{Driver, Error, Native};
+use driver::{error, Driver, Error, Native};
+use log::log;
 use dsp::Detector;
 use session::Config;
 use std::path::PathBuf;
@@ -36,7 +38,7 @@ BirriaSweep bridge: an MT7921AU Wi-Fi stick as a spectrum analyser in the browse
   --allow-origin URL     also accept a page hosted at this origin, e.g. https://example.github.io
   --rate 40|80           MS/s; 80 is experimental (70 MHz per sweep step) and can overrun
   --capture N            samples per sweep step, multiple of 2048 (default 16384; fewer = noisier)
-  --settle-us N          microseconds discarded after each retune (default 200, or 400
+  --settle-us N          microseconds discarded after each retune (default 250, at 80 MS/s 350, or 400
                          samples when the stick times the sweep); measure with --probe-settle
   --scheduler MODE       auto: the stick times the sweep itself if its driver can; host; stick
   --batch N              samples per native callback, multiple of 2048 (default 2048)
@@ -180,7 +182,7 @@ fn run(mut args: Args) -> Result<(), Error> {
     let folder = args.ui.take().unwrap_or_else(|| here.join("ui"));
     let ui = folder.canonicalize().ok().filter(|p| p.join("index.html").is_file());
     if named && ui.is_none() {
-        return Err(Error(format!("no index.html in {}", folder.display())));
+        return Err(error(format!("no index.html in {}", folder.display())));
     }
     // Take the port before touching the stick: a second bridge must not disturb the first.
     let tool = args.bench.is_some() || args.probe.is_some();
@@ -188,7 +190,7 @@ fn run(mut args: Args) -> Result<(), Error> {
         None
     } else {
         Some(std::net::TcpListener::bind((args.host.as_str(), args.port)).map_err(|e| {
-            Error(format!("Port {}: {e}. Is the bridge already running in another window?", args.port))
+            error(format!("Port {}: {e}. Is the bridge already running in another window?", args.port))
         })?)
     };
     let rate = args.config.rate;
@@ -198,15 +200,15 @@ fn run(mut args: Args) -> Result<(), Error> {
         let lib = args
             .lib
             .or_else(|| driver::find_library(&here))
-            .ok_or(Error("BirriaSDR libraries not found; pass --lib FOLDER (see docs/INSTALL.md)".into()))?;
-        println!("library: {}", lib.display());
+            .ok_or(error("BirriaSDR libraries not found; pass --lib FOLDER (see docs/INSTALL.md)"))?;
+        log!("library: {}", lib.display());
         Box::new(Native::load(&lib, rate, args.batch, args.queue, args.priority)?)
     };
     if args.scheduler == "stick" && !driver.can_sweep() {
-        return Err(Error("this driver build has no birriasdr_sweep_start; use --scheduler host".into()));
+        return Err(error("this driver build has no birriasdr_sweep_start; use --scheduler host"));
     }
     let stick = Stick::open(driver, rate).map_err(|e| {
-        Error(format!(
+        error(format!(
             "Could not open the stick: {e}\nCheck: stick in a USB 3 port, libusbK driver installed (docs/INSTALL.md), \
              no other program using it. Replug the stick and try again."
         ))
@@ -224,22 +226,22 @@ fn run(mut args: Args) -> Result<(), Error> {
             return tools::bench(stick, &config, range, args.fft, args.seconds, args.csv.as_deref());
         }
         let url = format!("http://127.0.0.1:{}/", args.port);
-        println!("BirriaSweep bridge running. Keep this window open; close it with Ctrl+C.");
+        log!("BirriaSweep bridge running. Keep this window open; close it with Ctrl+C.");
         if ui.is_some() {
-            println!("Page: {url}");
+            log!("Page: {url}");
             if args.browser {
                 sys::open_browser(&url);
             }
         } else {
             let extra = if args.port == 8075 { String::new() } else { format!("; add ?bridge=ws://127.0.0.1:{}", args.port) };
-            println!("Bridge only: open {HOSTED_PAGE} (or your own BrowSDR page) and choose \"Wi-Fi stick (BirriaSDR bridge)\"{extra}");
+            log!("Bridge only: open {HOSTED_PAGE} (or your own BrowSDR page) and choose \"Wi-Fi stick (BirriaSDR bridge)\"{extra}");
         }
         let server = server::Server::new(stick, config, ui, args.origins);
-        server.serve(listener.expect("bound above")).map_err(|e| Error(e.to_string()))
+        server.serve(listener.expect("bound above")).map_err(|e| error(e.to_string()))
     }));
     let closed = stick.close();
-    println!("{}", if closed.is_ok() { "stick closed" } else { "the stick was not closed cleanly" });
-    result.unwrap_or_else(|_| Err(Error("internal error".into()))).and(closed)
+    log!("{}", if closed.is_ok() { "stick closed" } else { "the stick was not closed cleanly" });
+    result.unwrap_or_else(|_| Err(error("internal error"))).and(closed)
 }
 
 fn main() -> ExitCode {
@@ -252,7 +254,8 @@ fn main() -> ExitCode {
         return if tools::dsp().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     sys::install_stop_handler();
-    let result = parse(argv.into_iter()).map_err(Error).and_then(run);
+    let result = parse(argv.into_iter()).map_err(error).and_then(run);
+    log::flush();
     sys::CLOSED.store(true, Ordering::SeqCst);
     match result {
         Ok(()) => ExitCode::SUCCESS,

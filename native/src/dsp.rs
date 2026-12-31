@@ -4,9 +4,11 @@
 //! The arithmetic follows bridge/birria_bridge.py; tests/compare_with_python.py checks it.
 
 use crate::ring::Iq;
+use crate::stick::lock;
+use crate::sys::now_ns;
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const FULL_SCALE: f64 = 8192.0; // 14-bit samples
 const LEVEL_REFERENCE_FFT: f64 = 65536.0; // BrowSDR's level reference: dB values match its own FFT at this size
@@ -27,6 +29,9 @@ pub struct Plan {
     pub keep: usize,
     /// Tuning offset in bins that moves the DC notch between passes.
     pub shift: i64,
+    /// Distance between the starts of two FFTs. Half their length: the Hann window fades out at
+    /// both ends, so without overlap a burst that falls between two FFTs almost disappears.
+    pub hop: usize,
     /// Hann window with the level scaling folded in.
     window: Vec<f32>,
 }
@@ -46,7 +51,7 @@ impl Plan {
                 (hann * level / FULL_SCALE / n as f64) as f32
             })
             .collect();
-        Plan { fft_size: n, bin_hz, keep, shift, window }
+        Plan { fft_size: n, bin_hz, keep, shift, hop: n / 2, window }
     }
 
     fn guard(&self) -> i64 {
@@ -60,14 +65,35 @@ const MOST_SAG_DB: f32 = 12.0;
 const MOST_RISE_DB: f32 = 3.0;
 
 /// The learned shape of the stick's receive filter; see `Flatness::learn`.
-#[derive(Default)]
 struct Flatness {
     /// Steps per update; 0 switches the correction off.
     steps: usize,
-    /// Correction in dB per FFT size.
-    profiles: HashMap<usize, Vec<f32>>,
+    /// Correction in dB per FFT size, and how many updates it has seen. Shared by all sessions:
+    /// it belongs to the stick, so a reloaded page doesn't start without it.
+    profiles: &'static Mutex<HashMap<usize, (Vec<f32>, u32)>>,
+    /// The one for the FFT size in use.
+    profile: Vec<f32>,
+    updates: u32,
     recent: Vec<f32>,
     size: usize,
+    /// Time of the last update.
+    updated: i64,
+}
+
+/// After this many updates the shape is settled, and following it once a second is enough.
+pub const SETTLED: u32 = 8;
+/// With fewer different steps a steady signal can't be told from the filter.
+pub const FEWEST_STEPS: usize = 5;
+
+/// Steps held back for a page that can't draw them all, and what fills the DC notch.
+#[derive(Default)]
+struct StepMemory {
+    /// Only the bins in the two notch places count: their values from the last pass that could
+    /// see them, and from the one before that.
+    last: Vec<f32>,
+    before: Vec<f32>,
+    /// Peaks held back since the last message (empty if none).
+    held: Vec<f32>,
 }
 
 pub struct Dsp {
@@ -78,12 +104,12 @@ pub struct Dsp {
     power: Vec<f32>,
     db: Vec<f32>,
     flat: Flatness,
-    /// Per step: its last row, to fill the DC notch, and the peaks held back since the last
-    /// message (empty if none).
-    previous: HashMap<i64, (Vec<f32>, Vec<f32>)>,
+    previous: HashMap<i64, StepMemory>,
     /// (centre, side, spectrum) of the previous live capture.
     live_last: Option<(i64, i64, Vec<Complex32>)>,
     live: Vec<Complex32>,
+    /// Where the two captures of the live view are joined, as a fraction of the tuning offset.
+    pub live_join: f64,
     message: Vec<u8>,
 }
 
@@ -96,10 +122,11 @@ impl Dsp {
             scratch: Vec::new(),
             power: Vec::new(),
             db: Vec::new(),
-            flat: Flatness { steps: flat_steps, ..Default::default() },
+            flat: Flatness::new(flat_steps),
             previous: HashMap::new(),
             live_last: None,
             live: Vec::new(),
+            live_join: 0.5,
             message: Vec::new(),
         }
     }
@@ -135,7 +162,7 @@ impl Dsp {
         self.power.resize(n, 0.0);
         let mut frames = 0;
         // Frame by frame, so that all the work stays in the first-level cache.
-        for samples in iq.chunks_exact(n) {
+        for samples in iq.windows(n).step_by(plan.hop) {
             for ((x, s), w) in self.frame.iter_mut().zip(samples).zip(&plan.window) {
                 *x = Complex32::new(s[0] as f32 * w, s[1] as f32 * w);
             }
@@ -158,7 +185,7 @@ impl Dsp {
         let scale = if detector == Detector::Mean { 1.0 / frames.max(1) as f32 } else { 1.0 };
         let half = n.div_ceil(2);
         self.db.clear();
-        self.db.extend(self.power[half..].iter().chain(&self.power[..half]).map(|p| 10.0 * (p * scale + 1e-20).log10()));
+        self.db.extend(self.power[half..].iter().chain(&self.power[..half]).map(|p| decibels(p * scale + 1e-20)));
     }
 
     fn start_message(&mut self, first_hz: i64) {
@@ -174,27 +201,41 @@ impl Dsp {
     /// plan's bin width, levelled like BrowSDR's own FFT. The stick was tuned `shift` bins above
     /// `centre`; the same RF slice is sent whatever the shift. With `send` false the row is held
     /// back and the next message for this step carries the peaks of both.
-    pub fn sweep_row(&mut self, plan: &Plan, iq: &[Iq], centre: f64, shift: i64, fill_notch: bool, send: bool) -> Option<&[u8]> {
+    ///
+    /// `learn`: whether the sweep has enough different steps to learn the filter shape from.
+    pub fn sweep_row(&mut self, plan: &Plan, iq: &[Iq], centre: f64, shift: i64, learn: bool, send: bool) -> Option<&[u8]> {
         self.spectrum(plan, iq, Detector::Mean);
-        self.flat.learn(&self.db, plan.keep, plan.guard() as usize);
+        self.flat.select(plan.fft_size);
+        if learn {
+            self.flat.learn(&self.db, plan.keep, plan.guard() as usize, iq.len() / plan.fft_size);
+        }
         self.flat.apply(&mut self.db);
         let (n, keep) = (plan.fft_size as i64, plan.keep as i64);
         let lo = n / 2 - keep / 2 - shift;
         let first_hz = (centre + (lo + shift - n / 2) as f64 * plan.bin_hz).round_ties_even() as i64;
         let row = &mut self.db[lo as usize..(lo + keep) as usize];
-        let (last, held) = self.previous.entry(first_hz).or_default();
-        if fill_notch {
-            // Bins inside the notch (around the tuned frequency) come from the previous pass,
-            // which was tuned to the other side; interpolate only until there is one.
-            let from = (keep / 2 + shift - plan.guard()).max(0) as usize;
-            let to = (keep / 2 + shift + plan.guard() + 1).min(keep) as usize;
+        let StepMemory { last, before, held } = self.previous.entry(first_hz).or_default();
+        if plan.shift > 0 {
+            // Bins inside the notch (around the tuned frequency) come from an earlier pass, which
+            // was tuned to the other side; interpolate only until there is one.
+            let notch = |shift: i64| {
+                let from = (keep / 2 + shift - plan.guard()).max(0) as usize;
+                from..(keep / 2 + shift + plan.guard() + 1).min(keep) as usize
+            };
+            let (hidden, other) = (notch(shift), notch(-shift));
             if last.len() == row.len() {
-                row[from..to].copy_from_slice(&last[from..to]);
+                // Peaks held back already contain the last pass. Taking the one before gives these
+                // bins as many different values to peak over as the rest; otherwise the noise
+                // floor shows a 1 dB dent at every notch.
+                let source = if held.is_empty() { &*last } else { &*before };
+                row[hidden.clone()].copy_from_slice(&source[hidden]);
+                before[other.clone()].copy_from_slice(&last[other.clone()]);
+                last[other.clone()].copy_from_slice(&row[other]);
             } else {
-                interpolate(row, from.saturating_sub(1), to.min(row.len() - 1));
+                interpolate(row, hidden.start.saturating_sub(1), hidden.end.min(row.len() - 1));
+                *last = row.to_vec();
+                *before = row.to_vec();
             }
-            last.clear();
-            last.extend_from_slice(row);
         }
         if held.len() == row.len() {
             row.iter_mut().zip(held.iter()).for_each(|(r, h)| *r = r.max(*h));
@@ -213,6 +254,7 @@ impl Dsp {
     /// steady signal would never move out of its bins), only the one a wide sweep learned is used.
     pub fn watch_row(&mut self, plan: &Plan, iq: &[Iq], tuned: f64, detector: Detector) -> &[u8] {
         self.spectrum(plan, iq, detector);
+        self.flat.select(plan.fft_size);
         self.flat.apply(&mut self.db);
         let (n, keep, guard) = (plan.fft_size, plan.keep, plan.guard() as usize);
         let lo = n / 2 - keep / 2;
@@ -238,6 +280,10 @@ impl Dsp {
         self.frame.rotate_right((n as i64 / 2 + side * offset).rem_euclid(n as i64) as usize);
         let spectrum = std::mem::take(&mut self.frame);
         let edge = rate as f64 / 2.0 * 0.95;
+        // Between the two notches either capture is good. They have unrelated phases, so a steady
+        // signal right at the join would flicker: put it off the centre, where people look.
+        let join = n as i64 / 2 + (offset as f64 * self.live_join) as i64;
+        let between = n as i64 / 2 - offset..n as i64 / 2 + offset;
         let score = |i: usize, side: i64| {
             let d = ((i as i64 - n as i64 / 2 - side * offset) as f64 * bin_hz).abs();
             (d - DC_GUARD_HZ).min(edge - d)
@@ -248,6 +294,8 @@ impl Dsp {
         self.live.clear();
         self.live.extend((lo..lo + m).map(|i| match &last {
             _ if offset == 0 => spectrum[i],
+            // Tuned below the centre, the notch is below it: that capture serves the upper part.
+            Some((_, _, s)) if between.contains(&(i as i64)) => if (i as i64 >= join) == (side < 0) { spectrum[i] } else { s[i] },
             Some((_, other, s)) => if score(i, side) >= score(i, *other) { spectrum[i] } else { s[i] },
             // First capture at this centre: its notch shows once, without the bins that wrapped around.
             None => if score(i, side) > -edge { spectrum[i] } else { Complex32::default() },
@@ -267,9 +315,15 @@ impl Dsp {
         &self.message
     }
 
+    /// How often the filter shape for this FFT size has been updated.
+    pub fn learned(&mut self, fft_size: usize) -> u32 {
+        self.flat.select(fft_size);
+        self.flat.updates
+    }
+
     /// Lowest and highest correction for this FFT size, for the log.
     pub fn flat_range(&self, fft_size: usize) -> Option<(f32, f32)> {
-        let p = self.flat.profiles.get(&fft_size)?;
+        let p = Some(&self.flat.profile).filter(|p| p.len() == fft_size)?;
         Some((p.iter().copied().fold(f32::MAX, f32::min), p.iter().copied().fold(f32::MIN, f32::max)))
     }
 }
@@ -283,6 +337,21 @@ fn interpolate(row: &mut [f32], a: usize, b: usize) {
 }
 
 impl Flatness {
+    fn new(steps: usize) -> Self {
+        static PROFILES: OnceLock<Mutex<HashMap<usize, (Vec<f32>, u32)>>> = OnceLock::new();
+        let profiles = PROFILES.get_or_init(Mutex::default);
+        Flatness { steps, profiles, profile: Vec::new(), updates: 0, recent: Vec::new(), size: 0, updated: 0 }
+    }
+
+    /// Use the profile for this FFT size.
+    fn select(&mut self, n: usize) {
+        if self.size != n {
+            self.size = n;
+            self.recent.clear();
+            (self.profile, self.updates) = lock(self.profiles).get(&n).cloned().unwrap_or_default();
+        }
+    }
+
     /// The stick's receive filter makes the noise floor sag toward the edges of every capture, the
     /// same shape at every tuning. Learn it from the steps themselves: every `steps` steps, take
     /// the noise level per bin over them, smooth it across ~1% of the capture, and follow it
@@ -290,17 +359,13 @@ impl Flatness {
     ///
     /// Signals must not be mistaken for the filter. They only ever add power and sit at different
     /// bins in each step, so `noise_level` finds the noise as long as a bin is free in a fifth
-    /// of the steps. (The Python bridge takes the median; with few steps, or several video transmitters
-    /// on the air, that learned the signals and then subtracted them.) A shape that no filter has
-    /// means the band is fuller than that: it is thrown away.
-    fn learn(&mut self, db: &[f32], keep: usize, guard: usize) {
+    /// of the steps. (The Python bridge takes the median; with few steps, or several video
+    /// transmitters on the air, that learned the signals and then subtracted them.) A shape that
+    /// no filter has means the band is fuller than that: it is thrown away.
+    fn learn(&mut self, db: &[f32], keep: usize, guard: usize, averages: usize) {
         let n = db.len();
-        if self.steps == 0 {
+        if self.steps == 0 || (self.updates >= SETTLED && self.recent.is_empty() && now_ns() - self.updated < 1_000_000_000) {
             return;
-        }
-        if self.size != n {
-            self.size = n;
-            self.recent.clear();
         }
         self.recent.extend_from_slice(db);
         if self.recent.len() < self.steps * n {
@@ -312,7 +377,7 @@ impl Flatness {
                 for (c, step) in column.iter_mut().zip(self.recent.chunks_exact(n)) {
                     *c = step[bin];
                 }
-                noise_level(&mut column)
+                noise_level(&mut column, averages)
             })
             .collect();
         self.recent.clear();
@@ -326,39 +391,48 @@ impl Flatness {
             sum += at(i + width + 1) - at(i - width);
         }
         let middle = median(&mut smooth[n / 2 - n / 8..n / 2 + n / 8].to_vec());
-        let used = &smooth[(n - keep) / 2..(n + keep) / 2];
-        if used.iter().any(|s| s - middle > MOST_RISE_DB || s - middle < -MOST_SAG_DB) {
+        smooth.iter_mut().for_each(|s| *s -= middle);
+        self.updated = now_ns();
+        if smooth[(n - keep) / 2..(n + keep) / 2].iter().any(|s| *s > MOST_RISE_DB || *s < -MOST_SAG_DB) {
             return;
         }
-        match self.profiles.get_mut(&n) {
-            Some(profile) => {
-                for (p, s) in profile.iter_mut().zip(&smooth) {
-                    *p = 0.8 * *p + 0.2 * (s - middle);
-                }
-            }
-            None => {
-                smooth.iter_mut().for_each(|s| *s -= middle);
-                self.profiles.insert(n, smooth);
-            }
+        if self.profile.is_empty() {
+            self.profile = smooth;
+        } else {
+            self.profile.iter_mut().zip(&smooth).for_each(|(p, s)| *p = 0.8 * *p + 0.2 * s);
         }
+        self.updates += 1;
+        lock(self.profiles).insert(n, (self.profile.clone(), self.updates));
     }
 
     fn apply(&self, db: &mut [f32]) {
-        if let Some(profile) = self.profiles.get(&db.len()) {
-            db.iter_mut().zip(profile).for_each(|(d, p)| *d -= p);
-        }
+        db.iter_mut().zip(&self.profile).for_each(|(d, p)| *d -= p);
     }
 }
 
 /// Mean of the values that belong to the noise, when some of them are signals above it: start from
-/// a low quantile and take in what lies within the noise's own scatter (2 dB rms for the average of
-/// four spectra). The quantile alone would read higher the more signals there are.
-fn noise_level(v: &mut [f32]) -> f32 {
+/// a low quantile and take in what lies within the noise's own scatter, which shrinks with the
+/// number of averaged spectra. The quantile alone would read higher the more signals there are.
+fn noise_level(v: &mut [f32], averages: usize) -> f32 {
+    let scatter = 5.0 * (2.0 / (averages.max(1) as f32).sqrt()).max(1.0);
     let low = *v.select_nth_unstable_by(v.len() / 5, f32::total_cmp).1;
-    (0..3).fold(low + 1.0, |centre, _| {
-        let (sum, count) = v.iter().filter(|x| (**x - centre).abs() < 5.0).fold((0.0, 0u32), |(s, n), x| (s + x, n + 1));
+    (0..3).fold(low + scatter / 5.0, |centre, _| {
+        let (sum, count) = v.iter().filter(|x| (**x - centre).abs() < scatter).fold((0.0, 0u32), |(s, n), x| (s + x, n + 1));
         if count == 0 { centre } else { sum / count as f32 }
     })
+}
+
+/// 10 log10(p) for positive normal numbers, within 0.0001 dB. The compiler turns it into vector
+/// code on every CPU; the library's log10 took 40% of a step.
+#[inline]
+fn decibels(p: f32) -> f32 {
+    const C: [f32; 6] = [1.442_700_3, -0.721_248_7, 0.479_950_96, -0.365_385_98, 0.316_324_17, -0.209_711_49];
+    // Split into 2^e * m with m between sqrt(1/2) and sqrt(2).
+    let shifted = p.to_bits().wrapping_sub(0x3F35_04F3);
+    let e = (shifted as i32 >> 23) as f32;
+    let x = f32::from_bits((shifted & 0x007F_FFFF) + 0x3F35_04F3) - 1.0;
+    let series = ((((C[5] * x + C[4]) * x + C[3]) * x + C[2]) * x + C[1]) * x + C[0];
+    std::f32::consts::LOG10_2 * 10.0 * (e + x * series)
 }
 
 fn median(v: &mut [f32]) -> f32 {
@@ -388,6 +462,15 @@ mod tests {
                 // The two passes' notches must not overlap, or one would be filled from the other.
                 assert!(p.shift > p.guard(), "{fft}");
             }
+        }
+    }
+
+    #[test]
+    fn fast_decibels() {
+        let mut p = 1e-20f32;
+        while p < 1e6 {
+            assert!((decibels(p) as f64 - 10.0 * (p as f64).log10()).abs() < 1.5e-4, "{p}");
+            p *= 1.0007;
         }
     }
 

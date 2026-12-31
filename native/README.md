@@ -51,13 +51,28 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
   down to about 60 per second (`--max-sweeps`, 0 = send all). Peak-hold raises the noise floor
   slightly; the bench always counts and reports every sweep.
 
-One difference in the picture is intended. The Python bridge learns the receive filter's shape as
+- **Every second** the page gets `{"type":"rate","sweepsPerSecond":…,"rowsPerSecond":…}`, because it
+  can't count sweeps that were combined. The Python bridge doesn't send this.
+
+The picture differs from the Python bridge's in three intended ways; everything else is the same to
+0.01 dB (`tests/compare_with_python.py`).
+
+**Filter shape.** The Python bridge learns the receive filter's shape as
 the median over 24 steps. When signals fill half of the steps at the same place (a few steps, or
-several video transmitters), it learns the signals and then subtracts them. This bridge estimates
-the noise underneath and refuses shapes that no filter has.
+several video transmitters), it learns the signals and then subtracts them: in a simulation with all
+eight Raceband channels on, by up to 23 dB. This bridge estimates the noise underneath, refuses
+shapes that no filter has, and doesn't learn from ranges with fewer than five steps. For those it
+sweeps the whole band once for up to 1.5 s before it starts.
+
+**Short bursts.** The FFTs overlap by half. Without that, a 10 us burst could lose 36 dB when it fell
+between two FFTs; now at most 6 dB.
+
+**Narrow ranges.** A range that fits in one tuning is watched without a gap, with the DC notch just
+outside it. That works up to about 17 MHz (34 MHz at 80 MS/s). Wider ones alternate between two
+tunings that show each other's notch, where the Python bridge drew a line across 0.8 MHz.
 
 A signal inside the DC notch (0.8 MHz around each tuned frequency, moved between passes) is filled
-from the pass before, so it appears and disappears up to one pass late.
+from the pass before, so it appears and disappears a pass or two late.
 
 ## Measure
 

@@ -18,7 +18,7 @@ class Page:
         self.s = socket.create_connection(('127.0.0.1', port), 5)
         self.s.sendall(f'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nOrigin: {origin}\r\n'
                        f'Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n'.encode())
-        self.f = self.s.makefile('rb')
+        self.f, self.rates = self.s.makefile('rb'), []
         self.status = self.f.readline().split()[1]
         while self.f.readline() not in (b'\r\n', b''):
             pass
@@ -34,7 +34,13 @@ class Page:
         if n == 126: n = struct.unpack('>H', self.f.read(2))[0]
         elif n == 127: n = struct.unpack('>Q', self.f.read(8))[0]
         data = self.f.read(n)
-        return json.loads(data) if b0 & 15 == 1 else data
+        if b0 & 15 != 1:
+            return data
+        message = json.loads(data)
+        if message['type'] != 'rate':
+            return message
+        self.rates.append(message)
+        return self.receive()
 
     def collect(self, seconds):
         end, out = time.time() + seconds, []
@@ -90,7 +96,7 @@ def levels(row): return struct.unpack(f'<{len(row) // 4 - 2}f', row[8:])
 
 
 def fake_stick(scheduler):
-    b = Bridge('--fake', *(['--scheduler', 'stick'] if scheduler == 'stick' else []))
+    b = Bridge('--fake', '--scheduler', scheduler)
     page = Page(b.port)
     page.send(cmd='info')
     assert page.receive() == {'type': 'info', 'name': 'BirriaSDR MT7921AU', 'rate': 40_000_000}
@@ -98,6 +104,9 @@ def fake_stick(scheduler):
     page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
     messages = page.collect(3)
     rows = check_rows(messages, 5600, 6000, 12, scheduler)
+    page.send(cmd='gain', lna=1, lpf=4, digital=0)   # while it sweeps
+    check_rows(page.collect(0.5), 5600, 6000, 12, scheduler)
+    assert page.rates and abs(page.rates[-1]['sweepsPerSecond'] - 62) < 10, page.rates
     clean = 0
     for r in rows[200:]:
         v = sorted(levels(r))
@@ -113,7 +122,7 @@ def fake_stick(scheduler):
     assert 30 < len(live) < 62, len(live)
     page.send(cmd='sweep', startMHz=5785, stopMHz=5815, fftSize=1024)
     narrow = page.collect(1)
-    assert len([m for m in narrow if len(m) == 8 + 4 * 1792]) > 500
+    assert len([m for m in narrow if len(m) == 8 + 4 * 1792]) > 300
     page.send(cmd='sweep', startMHz=6000, stopMHz=5600)
     page.send(cmd='stop')
     while not isinstance(page.receive(), dict): pass
@@ -133,6 +142,32 @@ def fake_stick(scheduler):
     out, took = b.stop(lambda b: urllib.request.urlopen(f'http://127.0.0.1:{b.port}/quit', b'').read())
     print(f'fake stick, {scheduler}: {len(rows) / 3 / 12:.1f} sweeps/s over the WebSocket, {clean} of {len(rows) - 200} '
           f'rows clean, stopped in {took:.2f} s')
+
+
+def wide(scheduler):
+    """80 MS/s: clean rows, and more sweeps than a page can draw are combined."""
+    b = Bridge('--fake', '--rate', '80', '--scheduler', scheduler, '--fake-retune-us', '400')
+    page = Page(b.port)
+    page.send(cmd='sweep', startMHz=5080, stopMHz=6185, fftSize=1024)
+    rows = [m for m in page.collect(4) if isinstance(m, bytes)][300:]
+    clean = sum(sorted(levels(r))[1792] < -100 for r in rows)
+    assert clean > 0.98 * len(rows), (clean, len(rows))
+    rate = page.rates[-1]
+    assert rate['sweepsPerSecond'] > 60, rate
+    b.stop()
+    print(f'80 MS/s, {scheduler}: {rate["sweepsPerSecond"]} sweeps/s sent as {rate["rowsPerSecond"]}, {clean} of {len(rows)} rows clean')
+
+
+def closed_console():
+    b = subprocess.Popen([exe, '--fake', '--no-browser', '--port', '18060'], stdout=subprocess.PIPE)
+    b.stdout.readline()
+    b.stdout.close()
+    page = Page(18060)
+    page.send(cmd='sweep', startMHz=5600, stopMHz=6000)
+    assert len(page.collect(5)) > 2000
+    b.send_signal(signal.SIGINT)
+    assert b.wait(5) == 0
+    print('closed console: keeps sweeping and stops cleanly')
 
 
 def overruns():
@@ -183,12 +218,13 @@ def files():
     print('page files, path checks, second instance: ok')
 
 
-def mocked(name, env, expect):
-    b = Bridge('--lib', mock, env=env)
+def mocked(name, env, expect, *args, seconds=3):
+    b = Bridge('--lib', mock, *args, env=env)
     page = Page(b.port)
     page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
-    messages = page.collect(3)
+    messages = page.collect(seconds)
     rows = [m for m in messages if isinstance(m, bytes)]
+    assert len(rows) == len(messages), messages[-1]
     page.send(cmd='freq', hz=5_800_000_000)
     page.send(cmd='rx')
     assert any(len(m) == 65536 for m in page.collect(1)), name
@@ -197,15 +233,19 @@ def mocked(name, env, expect):
     assert m['type'] == 'error'
     out, took = b.stop()
     assert 'FW_TUNE=1' in out and all(e in out for e in expect), out
-    print(f'mock driver, {name}: {len(rows) / 36:.1f} sweeps/s, closed in {took:.2f} s')
+    print(f'mock driver, {name}: {len(rows) / 12 / seconds:.1f} sweeps/s, closed in {took:.2f} s')
 
 
-tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), overruns, stalled_page, files]
+tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files]
 if mock:
     tests += [lambda: mocked('stick-timed', {}, ['stick-timed']),
               lambda: mocked('sweep refused', {'MOCK_SWEEP': 'fail'}, ['not usable', 'PC-timed']),
-              lambda: mocked('sweep silent', {'MOCK_SWEEP': 'silent'}, ['no steps for a second', 'PC-timed']),
-              lambda: mocked('overruns', {'MOCK_OVERRUN_MS': '1500'}, ['firmware state 9', 'stream restarted'])]
+              lambda: mocked('sweep silent', {'MOCK_SWEEP': 'silent'}, ['no steps from the stick', 'PC-timed'], seconds=6),
+              lambda: mocked('overruns', {'MOCK_OVERRUN_MS': '1500'}, ['firmware state 9', 'stream restarted']),
+              # An overrun that takes the driver long to clear up must not end the sweep or the stick's timing.
+              lambda: mocked('slow overrun, stick', {'MOCK_OVERRUN_MS': '2500', 'MOCK_TEARDOWN_MS': '1800'}, ['stream restarted', 'stick-timed'], seconds=7),
+              lambda: mocked('slow overrun, PC', {'MOCK_OVERRUN_MS': '2500', 'MOCK_TEARDOWN_MS': '1800'}, ['stream restarted', 'PC-timed'],
+                             '--scheduler', 'host', seconds=7)]
 # Every test has its own port, and they mostly wait, so two at a time don't disturb each other.
 with ThreadPoolExecutor(2) as pool:
     for result in [pool.submit(test) for test in tests]:

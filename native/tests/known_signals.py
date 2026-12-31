@@ -50,9 +50,21 @@ class Air:
         return np.clip(np.round(np.stack([x.real, x.imag], 1)), -8192, 8191).astype(np.int16)
 
 
-def sweep(air, start, stop, passes, hold=lambda p: False):
+def run(header, steps, data):
+    out = subprocess.run([exe, '--dsp'], input=json.dumps({**header, 'steps': steps}).encode() + b'\n' + b''.join(data),
+                         stdout=subprocess.PIPE, check=True).stdout
+    messages, at = [], 0
+    while at < len(out):
+        size = struct.unpack_from('<I', out, at)[0]
+        messages.append(out[at + 4:at + 4 + size])
+        at += 4 + size
+    return messages
+
+
+def sweep(air, start, stop, passes, hold=lambda p: False, FFT=FFT):
     """Run the bridge's processing; returns the stitched dB line of every pass."""
     rate, span = air.rate, air.rate // 8 * 7
+    BIN = 20e6 / FFT
     n = FFT * rate // 20_000_000
     keep, shift = int(span / BIN) // 2 * 2, round(1e6 / BIN)
     count = int(np.ceil((stop - start) * 1e6 / (keep * BIN)))
@@ -63,19 +75,14 @@ def sweep(air, start, stop, passes, hold=lambda p: False):
             centre = start * 1e6 + i * keep * BIN + keep // 2 * BIN
             data.append(air.capture(centre + side * shift * BIN, p).tobytes())
             steps.append({'samples': CAPTURE, 'centre': centre, 'side': side, 'hold': hold(p)})
-    header = {'rate': rate, 'span': span, 'dc_offset': 2e6, 'flat_steps': 24, 'fft': FFT, 'steps': steps}
-    out = subprocess.run([exe, '--dsp'], input=json.dumps(header).encode() + b'\n' + b''.join(data),
-                         stdout=subprocess.PIPE, check=True).stdout
+    header = {'rate': rate, 'span': span, 'dc_offset': 2e6, 'flat_steps': 24, 'fft': FFT, 'learn': count >= 5}
     lines = np.full((passes, count * keep), np.nan)
-    at = 0
-    for k in range(len(steps)):
-        size = struct.unpack_from('<I', out, at)[0]
-        if size:
-            first = struct.unpack_from('<Q', out, at + 4)[0]
+    for k, message in enumerate(run(header, steps, data)):
+        if message:
+            first = struct.unpack_from('<Q', message)[0]
             position = (first - start * 1e6) / BIN
             assert position == int(position) == k % count * keep, 'step in the wrong place'
-            lines[k // count, int(position):int(position) + keep] = np.frombuffer(out, '<f4', (size - 8) // 4, at + 12)
-        at += 4 + size
+            lines[k // count, int(position):int(position) + keep] = np.frombuffer(message, '<f4', -1, 8)
     return lines, keep
 
 
@@ -153,12 +160,85 @@ def comes_and_goes(rate, start, stop):
     lines, _ = sweep(Air(rate, [(clear, -30, 20, 23), (notch, -30, 20, 23)]), start, stop, 30)
     seen = lambda hz: [p for p in range(8, 30) if lines[p][int(hz_to_bin(hz, start)) + np.arange(-1, 3)].max() > -80]
     assert seen(clear) == [20, 21, 22, 23], seen(clear)
+    level = lines[20:24, int(hz_to_bin(clear, start)) + np.arange(-1, 3)].max(axis=1)
+    assert np.abs(level - (-30 - 6.02 + OFFSET)).max() < 1.8, level     # up to 1.4 between two bins
     assert seen(notch) in ([20, 21, 22, 23, 24], [21, 22, 23, 24], [21, 22, 23]), seen(notch)
     # Peak-hold: one burst in a held-back pass must appear in the next message, once.
     lines, _ = sweep(Air(rate, [(clear, -30, 20, 20)]), start, stop, 30, hold=lambda p: p % 2 == 0)
     seen = [p for p in range(8, 30) if np.nanmax(np.append(lines[p][int(hz_to_bin(clear, start)) + np.arange(-1, 3)], -200)) > -80]
     assert seen == [21], seen
     return 'on and off in the right passes (in the notch: one pass late), a burst in a combined pass is kept'
+
+
+def combined(rate, start, stop):
+    """Every second pass held back: the floor must stay even, without a dent at the notch."""
+    lines, keep = sweep(Air(rate), start, stop, 121, hold=lambda p: p % 2 == 1)
+    line = smooth(mean(lines[40::2]), 33)
+    dent = np.abs(line - np.median(line)).max()
+    assert dent < 0.8, dent
+    return f'two sweeps combined: floor even within {dent:.2f} dB'
+
+
+def one_fft(rate):
+    """The finest bins the page can ask for, with the fewest spectra to average."""
+    lines, _ = sweep(Air(rate), 5080, 6185, 30, FFT=4096)
+    line = smooth(mean(lines[10:]), 257)
+    error = np.abs(line - np.median(line)).max()
+    assert error < 0.8, error
+    return f'floor with fft 4096 even within {error:.2f} dB'
+
+
+def few_steps(rate):
+    """Weak signals at the same place in each of three steps must not be learned as filter shape."""
+    span = rate / 8 * 7
+    level = floor_level(rate) + 4
+    signals = [(5650e6 + span * (i + 0.5), 15e6, level) for i in range(3)]
+    lines, keep = sweep(Air(rate, bands=signals), 5650, 5650 + int(3 * span / 1e6), 40)
+    line = smooth(mean(lines[20:]))
+    contrast = min(line[i * keep + keep // 2 + 60] - line[i * keep + keep // 8] for i in range(3))
+    assert contrast > 4.5, contrast
+    return f'weak signals at the same place in 3 steps still stand out by {contrast:.1f} dB'
+
+
+def short_bursts(rate):
+    """A short burst at every possible moment of a capture, in the narrow view and in the sweep."""
+    n = FFT * rate // 20_000_000
+    result = []
+    for kind, micros, allowed in (('watch', 10, 8), ('watch', 24, 5.5), ('sweep', 24, 4)):
+        length, steps, data = int(micros * rate / 1e6), [], []
+        for at in np.linspace(n, 3 * n, 60).astype(int):
+            x = np.zeros(CAPTURE, complex)
+            x[at:at + length] = 3000 * np.exp(2j * np.pi * 256.5 / n * np.arange(length))
+            data.append(np.stack([x.real, x.imag], 1).astype(np.int16).tobytes())
+            steps.append({'kind': kind, 'samples': CAPTURE, 'centre': 5.8e9, 'side': 0, 'detector': 'peak'})
+        header = {'rate': rate, 'span': rate // 8 * 7, 'dc_offset': 0, 'flat_steps': 0, 'fft': FFT}
+        peaks = [np.frombuffer(m, '<f4', -1, 8).max() for m in run(header, steps, data)]
+        spread = max(peaks) - min(peaks)
+        assert spread < allowed, (kind, micros, spread)
+        result.append(f'{micros} us {kind} {spread:.1f} dB')
+    return 'burst level depends on its moment by at most ' + ', '.join(result)
+
+
+def live(rate):
+    """Live view: steady tones at and near the centre, and where the notches are."""
+    worst = 0
+    for hz in (0, 1200, -1200, 40e3, 2e6, -2e6, 8e6, -15e6):
+        air = Air(rate, [(5.8e9 + hz, -20, 0, 1e9)])
+        steps, data = [], []
+        for i in range(12):
+            side = 1 if i % 2 else -1
+            data.append(air.capture(5.8e9 + side * 2e6, i).tobytes())
+            steps.append({'kind': 'live', 'samples': CAPTURE, 'centre': 5.8e9, 'side': side})
+        header = {'rate': rate, 'span': rate // 8 * 7, 'dc_offset': 2e6, 'flat_steps': 0, 'fft': FFT}
+        for m in run(header, steps, data)[1:]:
+            x = np.frombuffer(m, '<i2').astype(float).reshape(-1, 2) @ [1, 1j]
+            t = np.arange(len(x)) / 40e6
+            w = np.hanning(len(x))
+            got = 20 * np.log10(np.abs(np.sum(x * w * np.exp(-2j * np.pi * hz * t))) / w.sum() / 8192)
+            sag = 6.5 * (hz / (rate / 2)) ** 2
+            worst = max(worst, abs(got + 20 + sag))
+    assert worst < 2, worst
+    return f'steady tones keep their level within {worst:.1f} dB from snapshot to snapshot'
 
 
 race = [(5658e6 + 37e6 * i, 20e6, -80) for i in range(8)]
@@ -171,7 +251,13 @@ for rate in (40_000_000, 80_000_000):
     jobs[f'{M} bursts'] = lambda r=rate: comes_and_goes(r, 5600, 6000)
     jobs[f'{M} video'] = lambda r=rate, s=span: bands(r, 'one 20 MHz signal across a step edge', 5600, 6000, 30, [(5600e6 + 2 * s, 20e6, -75)], 1.0)
     jobs[f'{M} race'] = lambda r=rate: bands(r, 'all eight Raceband channels', 5600, 6000, 40, race, 1.2)
-    jobs[f'{M} two steps'] = lambda r=rate, s=span: bands(r, 'steady signal in a two-step range', 5600, 5600 + int(2 * s / 1e6), 60, [(5600e6 + s * 0.3, 20e6, -75)], 1.2)
+    # Too few steps to learn from: the bridge calibrates on the whole band first, which --dsp doesn't.
+    jobs[f'{M} two steps'] = lambda r=rate, s=span: bands(r, 'steady signal in a two-step range', 5600, 5600 + int(2 * s / 1e6), 60, [(5600e6 + s * 0.3, 20e6, -75)], 6)
+    jobs[f'{M} three steps'] = lambda r=rate: few_steps(r)
+    jobs[f'{M} combined'] = lambda r=rate: combined(r, 5600, 6000)
+    jobs[f'{M} finest bins'] = lambda r=rate: one_fft(r)
+    jobs[f'{M} short bursts'] = lambda r=rate: short_bursts(r)
+    jobs[f'{M} live view'] = lambda r=rate: live(r)
     # Every step holds a signal at the same place: no way to tell it from the filter, so nothing may
     # be learned and the picture stays within the filter's own sag.
     jobs[f'{M} same place'] = lambda r=rate, s=span: bands(r, 'a signal at the same place in every step', 5600, 5880, 40,

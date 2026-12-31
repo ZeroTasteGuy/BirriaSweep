@@ -1,15 +1,20 @@
 //! The receiver as the rest of the bridge sees it: one continuous stream that is retuned while it
 //! runs, restarted by itself after an overrun, and always closed cleanly.
 
-use crate::driver::{Driver, Error, Gain, Result};
+use crate::driver::{error, Driver, Gain, Result};
+use crate::log::log;
 use crate::ring::Ring;
-use crate::sys::now_ns;
+use crate::sys::{now_ns, stopping};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const RESTARTS_PER_MINUTE: usize = 3;
+/// The library notices an overrun after 250 ms of silence and then resets the stick; with its
+/// time-outs that can take a few seconds.
+const DYING_NS: i64 = 6_000_000_000;
+const SECOND: i64 = 1_000_000_000;
 
 pub struct Stick {
     driver: Box<dyn Driver>,
@@ -17,25 +22,34 @@ pub struct Stick {
     /// Serialises everything that controls the device.
     control: Mutex<Control>,
     /// Why the stream ended; set by the stream thread as its last act.
-    error: Mutex<Option<String>>,
+    ended: Mutex<Option<String>>,
     failed: AtomicBool,
     /// Cleared when the driver's stick-timed sweep turned out not to work.
     pub use_sweep: AtomicBool,
     pub restarts: AtomicU64,
+    /// Number of the running stick-timed sweep, 0 for none.
+    sweep: AtomicU64,
 }
 
 struct Control {
     reader: Option<JoinHandle<()>>,
+    /// The stream runs but delivers nothing.
+    silent: bool,
     center: u64,
     gain: Gain,
-    /// The running stick-timed sweep: frequencies, samples per step, settling samples.
+    /// Frequencies, samples per step and settling samples of the running stick-timed sweep.
     sweep: Option<(Vec<u64>, u32, u32)>,
+    sweeps: u64,
     closed: bool,
     recent: Vec<i64>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner()) // a panic elsewhere must not block the clean close
+}
+
+fn pause() {
+    std::thread::sleep(Duration::from_millis(1));
 }
 
 impl Stick {
@@ -48,18 +62,30 @@ impl Stick {
             ring: Box::leak(Box::new(Ring::new(rate))),
             control: Mutex::new(Control {
                 reader: None,
+                silent: false,
                 center: 5_695_000_000,
                 gain: [1, 4, 0],
                 sweep: None,
+                sweeps: 0,
                 closed: false,
                 recent: Vec::new(),
             }),
-            error: Mutex::new(None),
+            ended: Mutex::new(None),
             failed: AtomicBool::new(false),
             use_sweep: AtomicBool::new(use_sweep),
             restarts: AtomicU64::new(0),
+            sweep: AtomicU64::new(0),
         }));
-        stick.start(&mut lock(&stick.control))?;
+        let mut control = lock(&stick.control);
+        let mut result = stick.start(&mut control);
+        if result.is_err() && control.reader.is_some() {
+            result = stick.revive(&mut control); // it opened; overruns do happen in the first second
+        }
+        drop(control);
+        if let Err(e) = result {
+            let _ = stick.close();
+            return Err(e);
+        }
         Ok(stick)
     }
 
@@ -67,130 +93,189 @@ impl Stick {
         self.failed.load(Ordering::Acquire)
     }
 
+    fn why(&self) -> String {
+        lock(&self.ended).clone().unwrap_or_else(|| "no samples".into())
+    }
+
+    /// Open the device and wait for its first samples. On an error the reader may be left for
+    /// `stop` to end.
     fn start(&'static self, control: &mut Control) -> Result<()> {
         self.driver.open(control.center, control.gain)?;
         self.ring.restart();
-        *lock(&self.error) = None;
+        *lock(&self.ended) = None;
         self.failed.store(false, Ordering::Release);
+        control.silent = false;
         let reader = std::thread::Builder::new().name("usb-reader".into()).spawn(move || {
-            let error = match self.driver.stream(self.ring) {
+            let why = match self.driver.stream(self.ring) {
                 Ok(()) => "stream ended".to_string(), // only after a cancel
-                Err(e) => e.0,
+                Err(e) => e.text,
             };
-            *lock(&self.error) = Some(error);
+            *lock(&self.ended) = Some(why);
             self.failed.store(true, Ordering::Release);
         });
         match reader {
             Ok(handle) => control.reader = Some(handle),
             Err(e) => {
                 let _ = self.driver.close();
-                return Err(Error(format!("could not start the reader thread: {e}")));
+                return Err(error(format!("could not start the reader thread: {e}")));
             }
         }
         // Firmware boot takes a moment; a retune before samples flow would be refused.
-        let (from, deadline) = (self.ring.position(), now_ns() + 5_000_000_000);
-        while self.ring.position() == from && !self.failed() && now_ns() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        let (from, deadline) = (self.ring.position(), now_ns() + 5 * SECOND);
+        while self.ring.position() == from {
+            if self.failed() || stopping() || now_ns() > deadline {
+                control.silent = true;
+                return Err(error(self.why()));
+            }
+            pause();
         }
         Ok(())
     }
 
-    fn stop(&self, control: &mut Control) -> Result<()> {
+    /// End the stream and close the device. Never closes under a running read: that is what wedges
+    /// the stick.
+    fn stop(&self, control: &mut Control, patience_ns: i64) -> Result<()> {
+        self.sweep.store(0, Ordering::Release);
         if control.sweep.take().is_some() && !self.failed() {
             let _ = self.driver.sweep_stop();
         }
-        if let Some(reader) = control.reader.take() {
-            let deadline = now_ns() + 10_000_000_000;
-            while !reader.is_finished() {
-                if now_ns() > deadline {
-                    // Closing under a running read is what wedges the stick.
-                    control.reader = Some(reader);
-                    return Err(Error("the stream doesn't stop; leaving the device open".into()));
-                }
-                self.driver.cancel(); // repeated, as a cancel during start-up is refused
-                std::thread::sleep(Duration::from_millis(5));
+        let Some(reader) = control.reader.take() else { return Ok(()) };
+        let begun = now_ns();
+        let mut told = begun;
+        while !reader.is_finished() {
+            let now = now_ns();
+            if now - begun > patience_ns {
+                control.reader = Some(reader);
+                return Err(error("the stream doesn't stop"));
             }
-            let _ = reader.join();
-            self.driver.close()?;
+            if now - told > 3 * SECOND {
+                told = now;
+                log!("waiting for the stick to stop; please don't end the program by force");
+            }
+            self.driver.cancel(); // repeated, as a cancel during start-up is refused
+            std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        let _ = reader.join();
+        self.driver.close()
     }
 
     /// Reopen the device at the same frequency and gain if the stream has stopped. The stick
     /// sometimes overruns (firmware state 9); this brings it back, at most three times a minute.
     fn revive(&'static self, control: &mut Control) -> Result<()> {
-        if control.closed {
-            return Err(Error("the bridge is shutting down".into()));
+        loop {
+            if control.closed || stopping() {
+                return Err(error("the bridge is shutting down"));
+            }
+            if !self.failed() && !control.silent && control.reader.is_some() {
+                return Ok(());
+            }
+            let why = self.why();
+            let now = now_ns();
+            control.recent.retain(|t| now - t < 60 * SECOND);
+            if control.recent.len() >= RESTARTS_PER_MINUTE {
+                return Err(error(format!("stream stopped: {why} (already restarted {RESTARTS_PER_MINUTE} times this minute)")));
+            }
+            control.recent.push(now);
+            log!("stream stopped: {why}");
+            if let Err(e) = self.stop(control, 15 * SECOND) {
+                if control.reader.is_some() {
+                    return Err(e);
+                }
+                log!("closing the stick reported: {e}"); // a fresh open may still work
+            }
+            match self.start(control) {
+                Ok(()) => {
+                    self.restarts.fetch_add(1, Ordering::Relaxed);
+                    log!("stream restarted after {:.1} s", (now_ns() - now) as f64 / 1e9);
+                }
+                Err(e) => {
+                    *lock(&self.ended) = Some(e.text);
+                    control.silent = true;
+                }
+            }
         }
-        if !self.failed() && control.reader.is_some() {
-            return Ok(());
-        }
-        let reason = lock(&self.error).clone().unwrap_or_else(|| "the device could not be reopened".into());
-        let now = now_ns();
-        control.recent.retain(|t| now - t < 60_000_000_000);
-        if control.recent.len() >= RESTARTS_PER_MINUTE {
-            return Err(Error(format!("stream stopped: {reason} (already restarted {RESTARTS_PER_MINUTE} times this minute)")));
-        }
-        control.recent.push(now);
-        println!("stream stopped: {reason}");
-        self.stop(control)?;
-        self.start(control)?;
-        self.restarts.fetch_add(1, Ordering::Relaxed);
-        println!("stream restarted after {:.1} s", (now_ns() - now) as f64 / 1e9);
-        Ok(())
     }
 
     pub fn ensure_stream(&'static self) -> Result<()> {
         self.revive(&mut lock(&self.control))
     }
 
-    /// Run a control call. If it fails because the stream just died, restart and try once more.
-    fn controlled(&'static self, control: &mut Control, call: impl Fn(&dyn Driver) -> Result<()>) -> Result<()> {
-        self.revive(control)?;
-        let Err(error) = call(&*self.driver) else { return Ok(()) };
-        // The reader needs a moment to notice and to reset the stick.
-        let deadline = now_ns() + 500_000_000;
+    /// After something went wrong: find out whether the stream is dying. Returns true if it was
+    /// (it runs again now) and false if it is healthy.
+    pub fn check_up(&'static self) -> Result<bool> {
+        let mut control = lock(&self.control);
+        self.check_up_locked(&mut control)
+    }
+
+    fn check_up_locked(&'static self, control: &mut Control) -> Result<bool> {
+        let (from, begun) = (self.ring.position(), now_ns());
         while !self.failed() {
-            if now_ns() > deadline {
-                return Err(error);
+            // Buffered samples can still trickle in at first, so look twice.
+            if self.ring.position() != from && now_ns() - begun > 400_000_000 {
+                let again = self.ring.position();
+                std::thread::sleep(Duration::from_millis(50));
+                if self.ring.position() != again {
+                    return Ok(false);
+                }
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if stopping() || now_ns() - begun > DYING_NS {
+                control.silent = true;
+                break;
+            }
+            pause();
         }
         self.revive(control)?;
-        call(&*self.driver)
+        Ok(true)
+    }
+
+    /// Run a control call. If it fails because the stream is dying, restart and try once more.
+    fn controlled(&'static self, control: &mut Control, call: impl Fn(&dyn Driver) -> Result<()>) -> Result<()> {
+        self.revive(control)?;
+        match call(&*self.driver) {
+            Ok(()) => Ok(()),
+            Err(e) if e.request => Err(e),
+            Err(_) => {
+                self.check_up_locked(control)?;
+                call(&*self.driver)
+            }
+        }
     }
 
     /// Retune. Returns the position in the stream from which samples have the new frequency,
     /// apart from settling: samples still under way from before the retune lie ahead of it.
     pub fn tune(&'static self, hz: u64) -> Result<u64> {
         let mut control = lock(&self.control);
-        self.controlled(&mut control, |d| d.tune(hz))?;
-        control.center = hz;
-        let deadline = now_ns() + 1_000_000_000;
-        loop {
-            if let Some(position) = self.ring.position_at(now_ns()) {
-                return Ok(position);
+        self.end_sweep(&mut control)?; // one that a replaced page left behind
+        for _ in 0..2 {
+            self.controlled(&mut control, |d| d.tune(hz))?;
+            control.center = hz;
+            let deadline = now_ns() + SECOND;
+            while now_ns() < deadline && !self.failed() {
+                if let Some(position) = self.ring.position_at(now_ns()) {
+                    return Ok(position);
+                }
+                std::thread::sleep(Duration::from_micros(100));
             }
-            if self.failed() || now_ns() > deadline {
-                return Err(Error("no samples from the stick".into()));
-            }
-            std::thread::sleep(Duration::from_micros(100));
+            self.check_up_locked(&mut control)?;
         }
+        Err(error("no samples from the stick"))
     }
 
     pub fn set_gain(&'static self, gain: Gain) -> Result<()> {
         let mut control = lock(&self.control);
         // The driver refuses gain changes while the stick sweeps: pause it around the change.
         let sweep = control.sweep.clone().filter(|_| !self.failed());
-        if sweep.is_some() {
-            self.end_sweep(&mut control)?;
-        }
+        let number = self.sweep.load(Ordering::Acquire);
+        self.end_sweep(&mut control)?;
         let result = self.controlled(&mut control, |d| d.set_gain(gain));
         if result.is_ok() {
             control.gain = gain;
         }
         if let Some((hz, samples, settle)) = sweep {
-            self.begin_sweep(&mut control, &hz, samples, settle)?;
+            // If this fails, the sweep's own thread finds its number gone and starts over.
+            if self.begin_sweep(&mut control, &hz, samples, settle).is_ok() {
+                self.sweep.store(number, Ordering::Release);
+            }
         }
         result
     }
@@ -203,35 +288,50 @@ impl Stick {
     }
 
     fn end_sweep(&'static self, control: &mut Control) -> Result<()> {
+        self.sweep.store(0, Ordering::Release);
         if control.sweep.take().is_none() || self.failed() {
             return Ok(()); // a stream that ended took its sweep with it
         }
         // After a failed stop the stick may still be sweeping; it can be asked again.
         let stopped = (0..3).any(|_| self.driver.sweep_stop().is_ok());
         self.ring.reset_clock();
-        if stopped || self.failed() {
+        if stopped {
             return Ok(());
         }
-        println!("the stick doesn't end its sweep; restarting the stream");
-        self.stop(control)?;
+        control.silent = true; // neither state is certain any more: restart the stream
         self.revive(control)
     }
 
-    pub fn sweep_start(&'static self, hz: &[u64], samples: u32, settle: u32) -> Result<()> {
+    /// Let the stick step through `hz` by itself. Returns the sweep's number.
+    pub fn sweep_start(&'static self, hz: &[u64], samples: u32, settle: u32) -> Result<u64> {
         let mut control = lock(&self.control);
+        self.end_sweep(&mut control)?;
         self.revive(&mut control)?;
         while self.ring.next_step().is_some() {} // left over from an earlier sweep
-        self.begin_sweep(&mut control, hz, samples, settle)
+        self.begin_sweep(&mut control, hz, samples, settle)?;
+        control.sweeps += 1;
+        self.sweep.store(control.sweeps, Ordering::Release);
+        Ok(control.sweeps)
     }
 
-    pub fn sweep_stop(&'static self) -> Result<()> {
-        self.end_sweep(&mut lock(&self.control))
+    /// Whether sweep `number` is still the stick's current one.
+    pub fn is_sweeping(&self, number: u64) -> bool {
+        self.sweep.load(Ordering::Acquire) == number && !self.failed()
+    }
+
+    /// End sweep `number`, unless something else has ended or replaced it.
+    pub fn sweep_stop(&'static self, number: u64) -> Result<()> {
+        let mut control = lock(&self.control);
+        if self.sweep.load(Ordering::Acquire) != number {
+            return Ok(());
+        }
+        self.end_sweep(&mut control)
     }
 
     /// Stop the stream and close the device, once and for all.
     pub fn close(&self) -> Result<()> {
         let mut control = lock(&self.control);
         control.closed = true;
-        self.stop(&mut control)
+        self.stop(&mut control, 60 * SECOND)
     }
 }

@@ -1,7 +1,8 @@
 /* A stand-in for the BirriaSDR library, to test how the bridge drives the real C interface: the
  * order of calls, restarts and the clean close. Build it against the driver's own header:
  *   cc -shared -fPIC -I BirriaSDR/include tests/mock_birriasdr.c -o DIR/libbirriasdr.so -lpthread
- * MOCK_OVERRUN_MS ends each stream that long after its start; MOCK_SWEEP=fail|silent breaks the
+ * MOCK_OVERRUN_MS ends each stream that long after its start, after MOCK_TEARDOWN_MS (default 50)
+ * during which control calls return BUSY, as in the real library; MOCK_SWEEP=fail|silent breaks the
  * sweep. Misuse that would wedge a real stick prints "MISUSE". */
 #include <birriasdr.h>
 #include <pthread.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <time.h>
 
-struct birriasdr_dev { atomic_int reading, cancel, sweeping; uint32_t rate, count, samples, settle;
+struct birriasdr_dev { atomic_int reading, dying, cancel, sweeping; uint32_t rate, count, samples, settle;
                        uint64_t hz[80]; birriasdr_sweep_cb_t step; void *step_context; pthread_mutex_t lock; };
 static struct birriasdr_dev device = {.lock = PTHREAD_MUTEX_INITIALIZER};
 static atomic_int opened;
@@ -37,12 +38,13 @@ int birriasdr_set_sample_rate(birriasdr_dev_t *d, uint32_t r) { d->rate = r; ret
 int birriasdr_set_tuner_bandwidth(birriasdr_dev_t *d, uint32_t b) { return b == d->rate ? 0 : -1; }
 int birriasdr_set_tuner_gain_mode(birriasdr_dev_t *d, int manual) { (void)d; return manual == 1 ? 0 : -1; }
 int birriasdr_set_gain_codes(birriasdr_dev_t *d, const struct birriasdr_gain *g)
-{ if (atomic_load(&d->sweeping)) return BIRRIASDR_ERROR_BUSY;
+{ if (atomic_load(&d->sweeping) || atomic_load(&d->dying)) return BIRRIASDR_ERROR_BUSY;
   printf("mock: gain %d %d %d\n", g->lna, g->lpf, g->digital); fflush(stdout); return g->lna <= 3 ? 0 : -1; }
 int birriasdr_set_center_freq(birriasdr_dev_t *d, uint64_t hz)
 {
     if (!atomic_load(&opened)) misuse("tuned while closed");
     if (atomic_load(&d->sweeping)) misuse("tuned during a sweep");
+    if (atomic_load(&d->dying)) return BIRRIASDR_ERROR_BUSY;
     if (atomic_load(&d->reading)) until(now() + 750e-6);
     return hz > 4000000000ull && hz < 8000000000ull ? 0 : BIRRIASDR_ERROR_UNSUPPORTED;
 }
@@ -75,8 +77,10 @@ int birriasdr_read_async(birriasdr_dev_t *d, birriasdr_read_async_cb_t cb, void 
         until(t);
         for (unsigned i = 0; i < 16384; i += n) { cb(iq, n, first, context); first += n; }
     }
-    until(now() + 0.05); /* the reset */
+    atomic_store(&d->dying, 1);
+    until(now() + (getenv("MOCK_TEARDOWN_MS") ? atof(getenv("MOCK_TEARDOWN_MS")) / 1000 : 0.05));
     atomic_store(&d->sweeping, 0);
+    atomic_store(&d->dying, 0);
     atomic_store(&d->reading, 0);
     return result;
 }
@@ -91,6 +95,7 @@ int birriasdr_sweep_start(birriasdr_dev_t *d, const uint64_t *hz, uint32_t count
     const char *mode = getenv("MOCK_SWEEP");
     if (count > 64 || samples % 2048 || samples > 32768 || settle < 256 || settle > 32768) return BIRRIASDR_ERROR_INVALID;
     if (mode && !strcmp(mode, "fail")) return BIRRIASDR_ERROR_UNSUPPORTED;
+    if (atomic_load(&d->dying) || atomic_load(&d->sweeping)) return BIRRIASDR_ERROR_BUSY;
     if (!atomic_load(&d->reading)) misuse("sweep without a read");
     pthread_mutex_lock(&d->lock);
     memcpy(d->hz, hz, count * sizeof *hz);

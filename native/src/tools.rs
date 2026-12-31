@@ -1,7 +1,8 @@
 //! Measurements that need no page: `--bench` and `--probe-settle`, and the hidden `--dsp` used by
 //! tests/compare_with_python.py.
 
-use crate::driver::{Error, Result};
+use crate::driver::{error, Result};
+use crate::log::log;
 use crate::dsp::{Detector, Dsp, Plan};
 use crate::ring::{Iq, Wait};
 use crate::session::{Config, Session, Sink};
@@ -48,6 +49,9 @@ impl Sink for BenchSink {
     }
 
     fn text(&self, text: &str) -> io::Result<()> {
+        if !text.contains("\"error\"") {
+            return Ok(()); // the rate report
+        }
         lock(&self.rows).error = Some(text.to_owned());
         self.closed.store(true, Ordering::Release);
         Ok(())
@@ -77,12 +81,12 @@ pub fn bench(stick: &'static Stick, config: &Config, range: (i64, i64), fft: i64
     let _ = thread.join();
     let rows = lock(&sink.rows);
     if let Some(e) = &rows.error {
-        return Err(Error(e.clone()));
+        return Err(error(e.clone()));
     }
     // Noise floor: the median bin of the averaged spectrum.
     let mut levels: Vec<f64> = rows.sums.values().flat_map(|(n, s)| s.iter().map(|p| 10.0 * (p / *n as f64).log10())).collect();
     levels.sort_by(f64::total_cmp);
-    println!(
+    log!(
         "{}",
         serde_json::json!({
             "range_mhz": [range.0, range.1], "seconds": (elapsed * 10.0).round() / 10.0,
@@ -101,7 +105,7 @@ pub fn bench(stick: &'static Stick, config: &Config, range: (i64, i64), fft: i64
                 text += &format!("{:.0},{:.2}\n", *hz as f64 + i as f64 * bin_hz, 10.0 * (p / *n as f64).log10());
             }
         }
-        std::fs::write(path, text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        std::fs::write(path, text).map_err(|e| error(format!("{}: {e}", path.display())))?;
     }
     Ok(())
 }
@@ -141,13 +145,13 @@ pub fn probe_settle(stick: &'static Stick, rate: u32, a: u64, b: u64, hops: u32)
         }
     }
     if used == 0 {
-        return Err(Error("no usable hops".into()));
+        return Err(error("no usable hops"));
     }
     let settled = &power[slices * 2 / 3..];
     let reference: Vec<f64> = (0..8).map(|i| settled.iter().map(|p| p[i]).sum::<f64>() / settled.len() as f64).collect();
     let slice_us = SLICE as f64 / rate as f64 * 1e6;
     let mut last_bad = None;
-    println!("{used} hops from {:.1} to {:.1} MHz; worst band against the settled spectrum:", a as f64 / 1e6, b as f64 / 1e6);
+    log!("{used} hops from {:.1} to {:.1} MHz; worst band against the settled spectrum:", a as f64 / 1e6, b as f64 / 1e6);
     for (i, p) in power.iter().enumerate() {
         let at = (i * SLICE) as f64 / rate as f64 * 1e6 - before as f64 / rate as f64 * 1e6;
         let worst = p.iter().zip(&reference).map(|(p, r)| 10.0 * (p / r).log10()).fold(0f64, |w, d| if d.abs() > w.abs() { d } else { w });
@@ -155,12 +159,12 @@ pub fn probe_settle(stick: &'static Stick, rate: u32, a: u64, b: u64, hops: u32)
             last_bad = Some(at + slice_us);
         }
         if at < 400.0 {
-            println!("{at:8.1} us  {worst:+6.1} dB");
+            log!("{at:8.1} us  {worst:+6.1} dB");
         }
     }
     match last_bad {
-        Some(us) => println!("last slice off by more than 1 dB ends {us:.0} us after the retune"),
-        None => println!("no slice was off by more than 1 dB"),
+        Some(us) => log!("last slice off by more than 1 dB ends {us:.0} us after the retune"),
+        None => log!("no slice was off by more than 1 dB"),
     }
     Ok(())
 }
@@ -174,8 +178,12 @@ pub fn dsp() -> io::Result<()> {
     let header: serde_json::Value = serde_json::from_slice(&input[..line])?;
     let get = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap_or(0.0);
     let rate = get(&header, "rate") as u32;
-    let plan = Plan::new(get(&header, "fft") as usize, rate, get(&header, "span") as u32, get(&header, "dc_offset"));
+    let mut plan = Plan::new(get(&header, "fft") as usize, rate, get(&header, "span") as u32, get(&header, "dc_offset"));
     let mut dsp = Dsp::new(get(&header, "flat_steps") as usize);
+    if header["like_python"] == true {
+        plan.hop = plan.fft_size;
+        dsp.live_join = 0.0;
+    }
     let samples: Vec<Iq> = input[line + 1..].chunks_exact(4).map(|b| [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]).collect();
     let mut rest = &samples[..];
     let mut out = io::stdout().lock();
@@ -190,7 +198,7 @@ pub fn dsp() -> io::Result<()> {
                 dsp.live(iq, rate, centre as i64, side, offset)
             }
             Some("watch") => dsp.watch_row(&plan, iq, centre, detector),
-            _ => dsp.sweep_row(&plan, iq, centre, side * plan.shift, get(&header, "dc_offset") != 0.0, step["hold"] != true).unwrap_or(&[]),
+            _ => dsp.sweep_row(&plan, iq, centre, side * plan.shift, header["learn"] != false, step["hold"] != true).unwrap_or(&[]),
         };
         out.write_all(&(message.len() as u32).to_le_bytes())?;
         out.write_all(message)?;

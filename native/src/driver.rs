@@ -10,12 +10,25 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 pub type Gain = [u8; 3]; // LNA, filter stage, digital: the driver's struct birriasdr_gain
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub text: String,
+    /// The request itself is impossible, such as a frequency out of range. Anything else may be a
+    /// stream that is just dying, which is worth a restart.
+    pub request: bool,
+}
+
+pub fn error(text: impl Into<String>) -> Error {
+    Error { text: text.into(), request: false }
+}
+
+pub fn bad_request(text: impl Into<String>) -> Error {
+    Error { text: text.into(), request: true }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -95,12 +108,12 @@ impl Native {
                 None => sys::set_env(name, "1"),
                 Some(v) if v.is_empty() => std::env::remove_var(name),
                 Some(v) if name == "BIRRIASDR_FAST_TUNE" && v == "2" => {
-                    return Err(Error("BIRRIASDR_FAST_TUNE=2 skips the PLL calibration and kills reception; use 1".into()))
+                    return Err(error("BIRRIASDR_FAST_TUNE=2 skips the PLL calibration and kills reception; use 1"))
                 }
                 Some(_) => {}
             }
         }
-        let directory = directory.canonicalize().map_err(|e| Error(format!("{}: {e}", directory.display())))?;
+        let directory = directory.canonicalize().map_err(|e| error(format!("{}: {e}", directory.display())))?;
         // SAFETY: loading runs the libraries' initialisers; these are the user's own driver files.
         // The signatures match include/birriasdr.h.
         unsafe {
@@ -109,7 +122,7 @@ impl Native {
             macro_rules! symbol {
                 ($name:literal) => {
                     *lib.get(concat!("birriasdr_", $name, "\0").as_bytes())
-                        .map_err(|e| Error(format!("{LIBRARY} has no birriasdr_{}: {e}", $name)))?
+                        .map_err(|e| error(format!("{LIBRARY} has no birriasdr_{}: {e}", $name)))?
                 };
             }
             let sweep = match (lib.get(b"birriasdr_sweep_start\0"), lib.get(b"birriasdr_sweep_stop\0")) {
@@ -138,7 +151,7 @@ impl Native {
 
     fn dev(&self) -> Result<Dev> {
         let dev = self.dev.load(Ordering::Acquire);
-        if dev.is_null() { Err(Error("the stick is closed".into())) } else { Ok(dev) }
+        if dev.is_null() { Err(error("the stick is closed")) } else { Ok(dev) }
     }
 
     fn check(&self, code: c_int) -> Result<()> {
@@ -147,7 +160,9 @@ impl Native {
         }
         // SAFETY: strerror returns a static string for every code.
         let text = unsafe { CStr::from_ptr((self.api.strerror)(code)) };
-        Err(Error(format!("BirriaSDR: {}", text.to_string_lossy())))
+        const INVALID: c_int = -1;
+        const UNSUPPORTED: c_int = -8;
+        Err(Error { text: format!("BirriaSDR: {}", text.to_string_lossy()), request: [INVALID, UNSUPPORTED].contains(&code) })
     }
 }
 
@@ -162,7 +177,7 @@ unsafe fn load(path: &Path) -> Result<Library> {
     };
     #[cfg(unix)]
     let library = Library::new(path);
-    library.map_err(|e: libloading::Error| Error(format!("{}: {e}", path.display())))
+    library.map_err(|e: libloading::Error| error(format!("{}: {e}", path.display())))
 }
 
 // The callbacks run on the driver's stream thread and must not panic across the C boundary: they
@@ -208,9 +223,13 @@ impl Driver for Native {
     fn close(&self) -> Result<()> {
         let dev = self.dev()?;
         // SAFETY: the caller has joined the stream thread and holds the control lock.
-        self.check(unsafe { (self.api.close)(dev) })?;
-        self.dev.store(std::ptr::null_mut(), Ordering::Release);
-        Ok(())
+        let code = unsafe { (self.api.close)(dev) };
+        // The library frees the handle whatever went wrong, unless a read is still running.
+        const BUSY: c_int = -4;
+        if code != BUSY {
+            self.dev.store(std::ptr::null_mut(), Ordering::Release);
+        }
+        self.check(code)
     }
 
     fn stream(&self, ring: &'static Ring) -> Result<()> {
@@ -225,7 +244,7 @@ impl Driver for Native {
             if unsafe { (self.api.get_stream_stats)(dev, &mut s) } != 0 {
                 return e;
             }
-            Error(format!(
+            error(format!(
                 "{e} (samples {}, packets {}, usb bytes {}, firmware state {}, dma errors {}, stage {}, reset {})",
                 s.samples, s.packets, s.usb_bytes, s.firmware_state, s.dma_errors, s.stage, s.reset_error
             ))
@@ -254,14 +273,14 @@ impl Driver for Native {
     }
 
     fn sweep_start(&self, hz: &[u64], samples: u32, settle: u32, ring: &'static Ring) -> Result<()> {
-        let (start, _) = self.api.sweep.ok_or(Error("this driver has no stick-timed sweep".into()))?;
+        let (start, _) = self.api.sweep.ok_or(error("this driver has no stick-timed sweep"))?;
         let context = ring as *const Ring as *mut c_void;
         // SAFETY: the callback and context outlive the sweep; the driver copies the list.
         self.check(unsafe { start(self.dev()?, hz.as_ptr(), hz.len() as u32, samples, settle, on_step, context) })
     }
 
     fn sweep_stop(&self) -> Result<()> {
-        let (_, stop) = self.api.sweep.ok_or(Error("this driver has no stick-timed sweep".into()))?;
+        let (_, stop) = self.api.sweep.ok_or(error("this driver has no stick-timed sweep"))?;
         // SAFETY: allowed during a stream.
         self.check(unsafe { stop(self.dev()?) })
     }

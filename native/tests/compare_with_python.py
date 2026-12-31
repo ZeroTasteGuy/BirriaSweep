@@ -73,7 +73,7 @@ def compare(name, ours, theirs, kind, skip, limit):
 for rate in (40_000_000, 80_000_000):
     bb.cfg.rate, bb.cfg.span_hz = rate, rate // 8 * 7
     bb.cfg.flat_steps = 0   # learned differently on purpose; tests/known_signals.py checks it
-    header = {'rate': rate, 'span': bb.cfg.span_hz, 'dc_offset': bb.cfg.dc_offset_hz, 'flat_steps': 0}
+    header = {'like_python': True, 'rate': rate, 'span': bb.cfg.span_hz, 'dc_offset': bb.cfg.dc_offset_hz, 'flat_steps': 0}
     for fft in (256, 1024, 1000, 4096):
         sink = Sink()
         session = bb.Session(Replay(), sink)

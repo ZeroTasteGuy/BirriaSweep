@@ -92,7 +92,8 @@ The bridge answers with binary messages:
 - **Sweep:** one message per step. It holds an 8-byte little-endian frequency of the first bin
   in Hz, then float32 dB values, one per bin.
 
-Errors arrive as `{"type":"error","message":…}`.
+Errors arrive as `{"type":"error","message":…}`. The [native bridge](../native/README.md) also
+sends `{"type":"rate","sweepsPerSecond":…,"rowsPerSecond":…}` once a second.
 
 ### Sweep processing
 

@@ -34,7 +34,7 @@ jobs:
           python-version: '3.12'
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - if: matrix.linker
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
       - run: cargo build --release --locked
       - if: matrix.linker == ''
         run: cargo test --release --locked
@@ -43,7 +43,7 @@ jobs:
         run: |
           exe=$PWD/target/${{ matrix.target }}/release/birria-bridge
           if [ -n "${{ matrix.linker }}" ]; then
-            printf '#!/bin/sh\nexec qemu-aarch64-static -L /usr/aarch64-linux-gnu %s "$@"\n' "$exe" > /tmp/bridge
+            printf '#!/bin/sh\nexec qemu-aarch64 -L /usr/aarch64-linux-gnu %s "$@"\n' "$exe" > /tmp/bridge
             chmod +x /tmp/bridge; exe=/tmp/bridge
           elif [ -f "$exe.exe" ]; then exe=$(cygpath -w "$exe.exe"); fi
           python tests/known_signals.py "$exe"
