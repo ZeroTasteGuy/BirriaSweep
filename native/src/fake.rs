@@ -15,6 +15,11 @@ use std::sync::Mutex;
 
 const TONES: [f64; 3] = [5_695e6, 5_806e6, 5_917e6];
 const BURSTS: f64 = 5_800e6; // 50 us every 5 ms
+/// Three access points at 2.4 GHz and an ExpressLRS link, whose control packets hop.
+const WIFI: [f64; 3] = [2_412e6, 2_437e6, 2_462e6];
+const WIFI_HALF_WIDTH_HZ: f64 = 8.5e6;
+const HOP_NS: i64 = 2_000_000; // 500 packets a second
+const HOP_ON_NS: i64 = 900_000;
 const NOTCH_HZ: f64 = 250_000.0;
 const NOISE_LEN: usize = 1 << 18;
 /// After a retune is reported done, the synthesiser still needs this long.
@@ -30,6 +35,8 @@ pub struct Fake {
     pub overrun_after_ms: Option<u32>,
     pub stick_sweep: bool,
     noise: Vec<Complex32>,
+    /// Noise as wide as a Wi-Fi channel, at 1 rms.
+    packet: Vec<Complex32>,
     /// The gain as a factor (f32 bits), 1 at the default codes.
     scale: AtomicU32,
     state: Mutex<State>,
@@ -45,12 +52,14 @@ struct State {
 
 impl Fake {
     pub fn new(rate: u32, retune_us: Option<u32>, overrun_after_ms: Option<u32>, stick_sweep: bool) -> Self {
+        let noise = noise(rate);
         Fake {
             rate,
             retune_us,
             overrun_after_ms,
             stick_sweep,
-            noise: noise(rate),
+            packet: band(&noise, rate, WIFI_HALF_WIDTH_HZ),
+            noise,
             scale: AtomicU32::new(1f32.to_bits()),
             state: Mutex::default(),
             cancel: AtomicBool::new(false),
@@ -79,10 +88,48 @@ impl Fake {
                 }
             }
         }
+        if center < 4e9 {
+            self.crowd(t, center, index, x);
+        }
         let scale = f32::from_bits(self.scale.load(Ordering::Relaxed));
         let clipped = |v: f32| (v * scale).clamp(-8192.0, 8191.0) as i16;
         for (o, s) in out.iter_mut().zip(x) {
             *o = [clipped(s.re), clipped(s.im)];
+        }
+    }
+
+    /// The 2.4 GHz band at host time `t`: packets of very different strength, and a hopping link.
+    fn crowd(&self, t: i64, center: f64, index: u64, x: &mut [Complex32]) {
+        let rate = self.rate as f64;
+        let mut add = |f: f64, amplitude: f32, wide: bool| {
+            if (f - center).abs() > rate / 2.0 {
+                return;
+            }
+            let step = (f - center) / rate;
+            let phase = (index as f64 * step).fract() * TAU;
+            let mut v = Complex32::new(phase.cos() as f32, phase.sin() as f32) * amplitude;
+            let turn = Complex32::new((step * TAU).cos() as f32, (step * TAU).sin() as f32);
+            let at = index as usize % (NOISE_LEN - 256);
+            for (s, p) in x.iter_mut().zip(&self.packet[at..]) {
+                *s += if wide { v * p } else { v };
+                v *= turn;
+            }
+        };
+        for (i, f) in WIFI.into_iter().enumerate() {
+            // Busy and quiet spells of 3 s, packets in slots of 4 ms, from stations near and far.
+            let (spell, slot) = (t / 3_000_000_000, t / 4_000_000);
+            let busy = 0.01 + 0.5 * chance(spell, i).powi(3);
+            let length = 200_000 + (3_000_000.0 * chance(slot, 10 + i)) as i64;
+            if chance(slot, 20 + i) < busy && t % 4_000_000 < length {
+                let db = 45.0 * chance(slot, 30 + i).powi(2);
+                add(f, 25.0 * 10f64.powf(db / 20.0) as f32, true);
+            }
+        }
+        // The link comes and goes, and changes in strength with the quad's position.
+        let flight = t / 5_000_000_000;
+        if t % HOP_NS < HOP_ON_NS && chance(flight, 41) < 0.6 {
+            let amplitude = 100.0 * 10f64.powf(1.5 * chance(flight, 42));
+            add(2_400.4e6 + 1e6 * (80.0 * chance(t / HOP_NS, 40)).floor(), amplitude as f32, false);
         }
     }
 
@@ -122,6 +169,27 @@ impl Fake {
         *index += 1;
         true
     }
+}
+
+/// A random number from 0 to 1 that is always the same for the same arguments.
+fn chance(slot: i64, what: usize) -> f64 {
+    let mut x = (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (what as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The part of `noise` within `half_width` of the middle, at 1 rms.
+fn band(noise: &[Complex32], rate: u32, half_width: f64) -> Vec<Complex32> {
+    let mut x = noise.to_vec();
+    let mut planner = FftPlanner::new();
+    planner.plan_fft_forward(NOISE_LEN).process(&mut x);
+    let edge = (half_width / rate as f64 * NOISE_LEN as f64) as usize;
+    x[edge..NOISE_LEN - edge].fill(Complex32::default());
+    planner.plan_fft_inverse(NOISE_LEN).process(&mut x);
+    let rms = (x.iter().map(|s| s.norm_sqr()).sum::<f32>() / NOISE_LEN as f32).sqrt();
+    x.iter_mut().for_each(|s| *s /= rms);
+    x
 }
 
 /// Made-up steps: nobody has published what the real codes do in dB.
@@ -220,7 +288,7 @@ impl Driver for Fake {
     }
 
     fn tune(&self, hz: u64) -> Result<()> {
-        if !(4_000_000_000..=8_000_000_000).contains(&hz) {
+        if !(4_000_000_000..=8_000_000_000).contains(&hz) && !(2_156_000_000..=2_610_000_000).contains(&hz) {
             return Err(bad_request("fake: frequency not supported"));
         }
         self.refuse_while_sweeping()?;
