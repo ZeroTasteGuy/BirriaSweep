@@ -1,0 +1,68 @@
+name: Native bridge
+
+on:
+  push:
+    paths: ['native/**', 'bridge/**', 'driver/**', '.github/workflows/native-bridge.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: linux-x64 }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, name: linux-arm64, linker: aarch64-linux-gnu-gcc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      # No Visual C++ runtime to install on the PC.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: matrix.linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+      - run: cargo build --release --locked
+      - if: matrix.linker == ''
+        run: cargo test --release --locked
+      - run: pip install numpy
+      - name: Known signals and comparison with the Python bridge
+        run: |
+          exe=$PWD/target/${{ matrix.target }}/release/birria-bridge
+          if [ -n "${{ matrix.linker }}" ]; then
+            printf '#!/bin/sh\nexec qemu-aarch64-static -L /usr/aarch64-linux-gnu %s "$@"\n' "$exe" > /tmp/bridge
+            chmod +x /tmp/bridge; exe=/tmp/bridge
+          elif [ -f "$exe.exe" ]; then exe=$(cygpath -w "$exe.exe"); fi
+          python tests/known_signals.py "$exe"
+          python tests/compare_with_python.py "$exe"
+          "$exe" --fake --bench 5600 6000 --seconds 5
+          "$exe" --fake --scheduler stick --rate 80 --fake-retune-us 400 --bench 5080 6185 --seconds 5
+      - name: End to end with a mock of the C driver
+        if: matrix.name == 'linux-x64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev
+          git clone -q https://github.com/ot0tot/BirriaSDR /tmp/BirriaSDR
+          git -C /tmp/BirriaSDR checkout -q 35439a93fd845c1105559382b17f35c1a0abb5b9
+          git -C /tmp/BirriaSDR apply "$GITHUB_WORKSPACE/driver/birriasdr-fast-sweep.patch"
+          mkdir /tmp/mock
+          cc -shared -fPIC -I /tmp/BirriaSDR/include tests/mock_birriasdr.c -o /tmp/mock/libbirriasdr.so -lpthread
+          python tests/end_to_end.py target/${{ matrix.target }}/release/birria-bridge /tmp/mock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: birria-bridge-${{ matrix.name }}
+          path: |
+            native/target/${{ matrix.target }}/release/birria-bridge
+            native/target/${{ matrix.target }}/release/birria-bridge.exe

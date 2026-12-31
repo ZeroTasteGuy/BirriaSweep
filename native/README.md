@@ -1,0 +1,78 @@
+# Native bridge
+
+A replacement for `bridge/birria_bridge.py` in Rust: same page, same WebSocket protocol, same port.
+One code base for Windows x64 and 64-bit ARM Linux (Raspberry Pi 4/5); no Python, no GPU.
+
+**Why Rust?** It compiles to native code like C++ and has no garbage collector, so nothing pauses a
+sweep. In a test on the same machine its FFT library was as fast as the C++ candidate (PFFFT) or
+faster, and it picks AVX on a PC and NEON on a Pi by itself at run time. The compiler also checks
+that threads share data safely, apart from the few marked lines around the sample ring.
+
+## Run
+
+    birria-bridge --lib DRIVER_FOLDER --ui PAGE_FOLDER --rate 80
+
+`DRIVER_FOLDER` holds `birriasdr.dll` and `libusb-1.0.dll` (`libbirriasdr.so` on Linux) from a build
+with `driver/birriasdr-fast-sweep.patch`. `--help` lists the options. Stop with Ctrl+C, by closing
+the window, or from a script with `curl -X POST http://127.0.0.1:8075/quit`: all three close the
+stick cleanly. Never kill the process.
+
+## Build
+
+**Ready-made:** the "Native bridge" workflow builds and tests `birria-bridge-windows-x64`,
+`-linux-x64` and `-linux-arm64` on every push. The Windows program needs nothing installed.
+
+**Windows:** needs the Rust toolchain besides the VS 2022 C++ Build Tools (it uses their linker; no
+CMake). Install it with `winget install Rustlang.Rustup`, then in this folder:
+
+    cargo build --release        ->  target\release\birria-bridge.exe
+
+**Raspberry Pi OS 64-bit / Linux:** `curl https://sh.rustup.rs -sSf | sh`, then the same command.
+For the USB reader to get real-time priority, run as root or allow `rtprio` in `limits.conf`.
+
+## How it works
+
+    USB thread (driver) --> sample ring --> FFT thread --> WebSocket
+                               ^
+    sweep timing: the stick itself, or this program
+
+- **The USB thread never waits.** It copies samples into a 4-million-sample ring and does a few
+  atomic stores: no lock, no system call. A consumer that is too slow loses its window, not the USB
+  stream.
+- **Stick-timed sweep** (`birriasdr_sweep_start`): used when the driver has it. Each finished step
+  is processed while the stick is already on the next ones. If the driver refuses or stays silent,
+  the bridge falls back to:
+- **PC-timed sweep:** the bridge estimates from the arrival times when the stick has *captured* the
+  last sample of a step and starts the next retune at that moment, up to one USB transfer (0.4 ms)
+  before the samples arrive. `--scheduler host|stick` forces one of the two.
+- **Overruns:** the stream is reopened at most three times a minute. Every window that touches the
+  gap is dropped.
+- **More sweeps than a page can draw** are combined in whole numbers, keeping the peak of every bin,
+  down to about 60 per second (`--max-sweeps`, 0 = send all). Peak-hold raises the noise floor
+  slightly; the bench always counts and reports every sweep.
+
+One difference in the picture is intended. The Python bridge learns the receive filter's shape as
+the median over 24 steps. When signals fill half of the steps at the same place (a few steps, or
+several video transmitters), it learns the signals and then subtracts them. This bridge estimates
+the noise underneath and refuses shapes that no filter has.
+
+A signal inside the DC notch (0.8 MHz around each tuned frequency, moved between passes) is filled
+from the pass before, so it appears and disappears up to one pass late.
+
+## Measure
+
+    birria-bridge --lib DIR --rate 80 --bench 5080 6185 --seconds 60 --csv spectrum.csv
+    birria-bridge --lib DIR --probe-settle 5650 5800
+
+The first prints sweeps per second, restarts, median and highest level as one JSON line. The second
+shows how long after a PC-timed retune the samples are disturbed; `--settle-us` must be longer.
+
+## Test (no stick)
+
+    cargo test --release
+    python tests/known_signals.py            # known signals: place, level, seams, notch, bursts
+    python tests/compare_with_python.py      # same samples through both bridges
+    python tests/end_to_end.py target/release/birria-bridge [MOCK_DRIVER_DIR]
+
+`--fake` runs everything against a synthetic stick in real time. While "retuning" it delivers loud
+garbage, so a wrongly timed window is visible at once.

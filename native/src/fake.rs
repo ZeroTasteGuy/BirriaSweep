@@ -1,0 +1,227 @@
+//! A stick made of software, for tests and benchmarks without hardware.
+//!
+//! It imitates what makes the real one hard to drive fast: samples are made in real time but
+//! arrive in whole USB transfers, a retune takes time, and what is captured during it is garbage.
+//! The garbage is loud on purpose: a window that starts too early or ends too late shows up as a
+//! raised noise floor.
+
+use crate::driver::{Driver, Error, Gain, Result};
+use crate::ring::{Iq, Ring};
+use crate::sys::{now_ns, sleep_until};
+use rustfft::{num_complex::Complex32, FftPlanner};
+use std::f64::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+const TONES: [f64; 3] = [5_695e6, 5_806e6, 5_917e6];
+const BURSTS: f64 = 5_800e6; // 50 us every 5 ms
+const NOTCH_HZ: f64 = 250_000.0;
+const NOISE_LEN: usize = 1 << 18;
+/// After a retune is reported done, the synthesiser still needs this long.
+const SETTLE_NS: i64 = 60_000;
+const GARBAGE: f32 = 3000.0;
+
+pub struct Fake {
+    pub rate: u32,
+    /// Duration of a retune seen by the caller; 0.75 ms was measured on the real stick.
+    pub retune_us: u32,
+    /// End the stream with an overrun this long after it starts.
+    pub overrun_after_ms: Option<u32>,
+    pub stick_sweep: bool,
+    noise: Vec<Complex32>,
+    state: Mutex<State>,
+    cancel: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    /// (start of the retune, usable from, frequency), in host nanoseconds.
+    tunes: Vec<(i64, i64, f64)>,
+    sweep: Option<(Vec<u64>, u32, u32)>,
+}
+
+impl Fake {
+    pub fn new(rate: u32, retune_us: u32, overrun_after_ms: Option<u32>, stick_sweep: bool) -> Self {
+        Fake {
+            rate,
+            retune_us,
+            overrun_after_ms,
+            stick_sweep,
+            noise: noise(rate),
+            state: Mutex::default(),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    /// Samples captured from host time `t`, tuned to `center`.
+    fn signal(&self, t: i64, center: f64, out: &mut [Iq]) {
+        let rate = self.rate as f64;
+        let index = (t as f64 * rate / 1e9) as u64;
+        let mut x = [Complex32::default(); 256];
+        let x = &mut x[..out.len()];
+        let at = index as usize % (NOISE_LEN - 256);
+        x.copy_from_slice(&self.noise[at..at + x.len()]);
+        let in_band = |f: f64| (f - center).abs() < rate / 2.0 && (f - center).abs() > NOTCH_HZ;
+        let burst = (index % (rate as u64 / 200)) < rate as u64 / 20_000;
+        for f in TONES.into_iter().chain([BURSTS].into_iter().filter(|_| burst)) {
+            if in_band(f) {
+                let step = (f - center) / rate;
+                let phase = (index as f64 * step).fract() * TAU;
+                let mut v = Complex32::new(phase.cos() as f32, phase.sin() as f32) * 3000.0;
+                let turn = Complex32::new((step * TAU).cos() as f32, (step * TAU).sin() as f32);
+                for s in x.iter_mut() {
+                    *s += v;
+                    v *= turn;
+                }
+            }
+        }
+        for (o, s) in out.iter_mut().zip(x) {
+            *o = [s.re as i16, s.im as i16];
+        }
+    }
+
+    fn garbage(&self, t: i64, out: &mut [Iq]) {
+        let at = (t as usize / 25) % (NOISE_LEN - 256);
+        for (o, s) in out.iter_mut().zip(&self.noise[at..]) {
+            *o = [(s.re * GARBAGE / 20.0) as i16, (s.im * GARBAGE / 20.0) as i16];
+        }
+    }
+
+    /// The stick steps through its list; only good samples are delivered.
+    fn run_step(&self, ring: &'static Ring, t: &mut i64, index: &mut usize, iq: &mut Vec<Iq>) -> bool {
+        let Some((list, samples, settle)) = self.state.lock().unwrap().sweep.clone() else { return false };
+        let ns = |n: u32| n as i64 * 1_000_000_000 / self.rate as i64;
+        *index %= list.len();
+        let start = *t + self.retune_us as i64 * 1000 + ns(settle);
+        iq.resize(samples as usize, [0; 2]);
+        for (i, part) in iq.chunks_mut(256).enumerate() {
+            self.signal(start + ns(i as u32 * 256), list[*index] as f64, part);
+        }
+        *t = start + ns(samples);
+        sleep_until(*t + 60_000);
+        // The sweep may have been stopped meanwhile; nothing is delivered after that.
+        let state = self.state.lock().unwrap();
+        if state.sweep.is_some() {
+            // SAFETY: valid buffer, and this is the only thread that writes to the ring.
+            unsafe { ring.step(iq.as_ptr().cast(), iq.len(), *index as u32, self.retune_us) };
+        }
+        *index += 1;
+        true
+    }
+}
+
+/// Gaussian noise at 20 per component with the stick's DC notch and sagging filter edges.
+fn noise(rate: u32) -> Vec<Complex32> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut uniform = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut x: Vec<Complex32> = (0..NOISE_LEN)
+        .map(|_| {
+            let (r, a) = ((-2.0 * (1.0 - uniform()).ln()).sqrt() * 20.0, uniform() * TAU);
+            Complex32::new((r * a.cos()) as f32, (r * a.sin()) as f32)
+        })
+        .collect();
+    let mut planner = FftPlanner::new();
+    planner.plan_fft_forward(NOISE_LEN).process(&mut x);
+    for (i, s) in x.iter_mut().enumerate() {
+        let k = if i < NOISE_LEN / 2 { i as f64 } else { i as f64 - NOISE_LEN as f64 };
+        let edge = k / (NOISE_LEN / 2) as f64; // -1..1 across the capture
+        let gain = if k.abs() * rate as f64 / NOISE_LEN as f64 <= NOTCH_HZ { 0.0 } else { 10f64.powf(-5.0 * edge * edge / 20.0) };
+        *s *= (gain / NOISE_LEN as f64) as f32;
+    }
+    planner.plan_fft_inverse(NOISE_LEN).process(&mut x);
+    x
+}
+
+impl Driver for Fake {
+    fn open(&self, center: u64, _: Gain) -> Result<()> {
+        *self.state.lock().unwrap() = State { tunes: vec![(0, 0, center as f64)], sweep: None };
+        self.cancel.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn stream(&self, ring: &'static Ring) -> Result<()> {
+        let transfer = if self.rate == 80_000_000 { 65536 } else { 16384 };
+        let ns = |n: usize| n as i64 * 1_000_000_000 / self.rate as i64;
+        let started = now_ns();
+        let (mut t, mut first, mut index) = (started, 0u64, 0);
+        let (mut iq, mut step) = (vec![[0i16; 2]; transfer], Vec::new());
+        while !self.cancel.load(Ordering::SeqCst) {
+            if self.overrun_after_ms.is_some_and(|ms| now_ns() - started > ms as i64 * 1_000_000) {
+                return Err(Error("fake overrun (firmware state 9)".into()));
+            }
+            if self.run_step(ring, &mut t, &mut index, &mut step) {
+                continue;
+            }
+            index = 0;
+            sleep_until(t + ns(transfer) + 60_000); // the transfer completes
+            let tunes = self.state.lock().unwrap().tunes.clone();
+            for (i, part) in iq.chunks_mut(256).enumerate() {
+                let at = t + ns(i * 256);
+                let &(_, good, center) = tunes.iter().rev().find(|x| x.0 <= at + ns(256)).unwrap_or(&tunes[0]);
+                if at < good { self.garbage(at, part) } else { self.signal(at, center, part) }
+            }
+            for packet in iq.chunks(2048) {
+                // SAFETY: valid buffer, and this is the only thread that writes to the ring.
+                unsafe { ring.stream(packet.as_ptr().cast(), packet.len(), first) };
+                first += packet.len() as u64;
+            }
+            t += ns(transfer);
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn tune(&self, hz: u64) -> Result<()> {
+        if !(4_000_000_000..=8_000_000_000).contains(&hz) {
+            return Err(Error("fake: frequency not supported".into()));
+        }
+        self.set_gain([0; 3])?; // refused at the same times
+        let start = now_ns();
+        let done = start + self.retune_us as i64 * 1000;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.tunes.push((start, done + SETTLE_NS, hz as f64));
+            if state.tunes.len() > 64 {
+                state.tunes.drain(..32);
+            }
+        }
+        sleep_until(done);
+        Ok(())
+    }
+
+    fn set_gain(&self, _: Gain) -> Result<()> {
+        if self.state.lock().unwrap().sweep.is_some() {
+            return Err(Error("fake: busy sweeping".into()));
+        }
+        Ok(())
+    }
+
+    fn can_sweep(&self) -> bool {
+        self.stick_sweep
+    }
+
+    fn sweep_start(&self, hz: &[u64], samples: u32, settle: u32, _: &'static Ring) -> Result<()> {
+        if hz.is_empty() || hz.len() > 64 || samples > 32768 || !(256..=32768).contains(&settle) {
+            return Err(Error("fake: invalid sweep".into()));
+        }
+        self.state.lock().unwrap().sweep = Some((hz.to_vec(), samples, settle));
+        Ok(())
+    }
+
+    fn sweep_stop(&self) -> Result<()> {
+        self.state.lock().unwrap().sweep = None;
+        Ok(())
+    }
+}

@@ -1,0 +1,536 @@
+//! One connected page: what it asked for, and the thread that feeds it.
+//!
+//! Scheduling (who retunes when) is separate from processing (samples to rows). Two schedulers
+//! can feed the same processing:
+//!
+//! * `sweep_by_host`: this program retunes. It knows from the sample clock when the stick has
+//!   captured a step, and starts the next retune at that moment, before the samples have even
+//!   arrived over USB. A second thread turns them into rows meanwhile.
+//! * `sweep_by_stick`: the stick steps through the list itself (birriasdr_sweep_start) and
+//!   delivers finished steps; this only processes them.
+
+use crate::driver::{Error, Result};
+use crate::dsp::{Detector, Dsp, Plan, DC_GUARD_HZ};
+use crate::ring::{Iq, Wait};
+use crate::stick::{lock, Stick};
+use crate::sys::{now_ns, sleep_until, stopping};
+use serde_json::{json, Value};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Config {
+    pub rate: u32,
+    /// Used per sweep step: the flat middle of the receive filter.
+    pub span_hz: u32,
+    /// Samples per sweep step and per live snapshot, a multiple of 2048.
+    pub capture: usize,
+    /// Discarded after each retune; None = the default of the scheduler in use.
+    pub settle_us: Option<u32>,
+    /// Tuning offset that moves the DC notch (0 = leave the notch).
+    pub dc_offset_hz: f64,
+    pub flat_steps: usize,
+    /// Faster sweeps are combined, keeping the peaks, down to about this many per second (0 = all).
+    pub max_sweeps: f64,
+    /// Samples per row when a sweep range fits in one tuning.
+    pub watch_samples: usize,
+    pub watch_detector: Detector,
+}
+
+impl Config {
+    fn settle(&self, default_us: u32) -> u64 {
+        self.settle_us.unwrap_or(default_us) as u64 * self.rate as u64 / 1_000_000
+    }
+}
+
+/// When this computer retunes, the sample clock can't see the delay that every delivery has, so
+/// the margin covers that as well as the settling (measure both with --probe-settle).
+const HOST_SETTLE_US: u32 = 200;
+/// When the stick retunes, it knows the sample: 400 samples were enough on the real one. The
+/// driver takes 256 to 32768.
+const STICK_SETTLE: u32 = 400;
+/// Longest list the stick can hold.
+const STICK_STEPS: usize = 64;
+
+/// Where rows go: a WebSocket, or the benchmark.
+pub trait Sink: Send + Sync {
+    fn binary(&self, data: &[u8]) -> io::Result<()>;
+    fn text(&self, text: &str) -> io::Result<()>;
+    fn is_open(&self) -> bool;
+}
+
+struct Sweep {
+    start_hz: f64,
+    stop_hz: f64,
+    plan: Plan,
+    capture: usize,
+}
+
+#[derive(Clone)]
+enum Mode {
+    Idle,
+    Live,
+    Sweep(Arc<Sweep>),
+}
+
+/// One captured step on its way to the processing thread.
+struct Job {
+    generation: u64,
+    sweep: Arc<Sweep>,
+    start: u64,
+    index: usize,
+    centre: f64,
+    shift: i64,
+}
+
+/// Decides which sweeps are sent when the stick is faster than a page can draw. Always a whole
+/// number of sweeps per message: a changing number would make the noise floor flicker.
+struct Pacer {
+    max: f64,
+    every: u32,
+    pass: u32,
+    last_index: usize,
+    since: i64,
+    passes: u32,
+}
+
+impl Pacer {
+    fn new(max: f64) -> Self {
+        Pacer { max, every: 1, pass: 0, last_index: 0, since: now_ns(), passes: 0 }
+    }
+
+    /// Whether to send step `index` of a sweep.
+    fn send(&mut self, index: usize, now: i64) -> bool {
+        if self.max <= 0.0 {
+            return true;
+        }
+        if index <= self.last_index {
+            self.pass += 1;
+            self.passes += 1;
+            let elapsed = now - self.since;
+            if elapsed > 500_000_000 {
+                let ratio = self.passes as f64 * 1e9 / elapsed as f64 / self.max;
+                if (ratio - self.every as f64).abs() > 0.6 {
+                    self.every = ratio.round().max(1.0) as u32;
+                }
+                (self.since, self.passes) = (now, 0);
+            }
+        }
+        self.last_index = index;
+        self.pass % self.every == 0
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    since: i64,
+    steps: u32,
+    tune_ns: i64,
+    rows: u32,
+    work_ns: i64,
+    worst_work_ns: i64,
+    lost: u32,
+    passes: u32,
+}
+
+/// Steps on their way through USB and processing. Far less than the ring holds.
+const JOBS: usize = 16;
+
+pub struct Session {
+    stick: &'static Stick,
+    config: Config,
+    sink: Arc<dyn Sink>,
+    mode: Mutex<Mode>,
+    /// Counts mode changes; work begun under an older number is dropped.
+    generation: AtomicU64,
+    centre: AtomicI64,
+    dsp: Mutex<Dsp>,
+    pacer: Mutex<Pacer>,
+    fault: Mutex<Option<Error>>,
+    stats: Mutex<Stats>,
+    ended: AtomicBool,
+}
+
+impl Session {
+    pub fn new(stick: &'static Stick, config: Config, sink: Arc<dyn Sink>) -> Arc<Session> {
+        let (dsp, pacer) = (Dsp::new(config.flat_steps), Pacer::new(config.max_sweeps));
+        Arc::new(Session {
+            stick,
+            config,
+            sink,
+            mode: Mutex::new(Mode::Idle),
+            generation: AtomicU64::new(0),
+            centre: AtomicI64::new(5_695_000_000),
+            dsp: Mutex::new(dsp),
+            pacer: Mutex::new(pacer),
+            fault: Mutex::new(None),
+            stats: Mutex::default(),
+            ended: AtomicBool::new(false),
+        })
+    }
+
+    // ---- commands from the page ------------------------------------------------------------
+
+    pub fn command(&self, text: &str) -> Result<()> {
+        let message: Value = serde_json::from_str(text).map_err(|e| Error(format!("bad command: {e}")))?;
+        let number = |key: &str| -> Result<i64> {
+            message.get(key).and_then(Value::as_f64).map(|v| v as i64).ok_or_else(|| Error(format!("command needs a number '{key}'")))
+        };
+        match message.get("cmd").and_then(Value::as_str) {
+            Some("info") => {
+                let info = json!({"type": "info", "name": "BirriaSDR MT7921AU", "rate": self.config.rate});
+                let _ = self.sink.text(&info.to_string());
+            }
+            Some("gain") => {
+                let code = |key: &str| Ok(number(key)?.clamp(0, 255) as u8);
+                self.stick.set_gain([code("lna")?, code("lpf")?, code("digital")?])?;
+            }
+            Some("freq") => self.centre.store(number("hz")?, Ordering::Relaxed),
+            Some("rx") => {
+                self.stick.ensure_stream()?;
+                self.set_mode(Mode::Live);
+            }
+            Some("sweep") => {
+                let (start, stop) = (number("startMHz")?, number("stopMHz")?);
+                let fft = if message.get("fftSize").is_some() { number("fftSize")? } else { 1024 };
+                self.sweep(start, stop, fft)?;
+            }
+            Some("stop") => self.set_mode(Mode::Idle),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn sweep(&self, start_mhz: i64, stop_mhz: i64, fft_size: i64) -> Result<()> {
+        if !(0..stop_mhz).contains(&start_mhz) || stop_mhz > 100_000 {
+            return Err(Error(format!("invalid sweep range {start_mhz}-{stop_mhz} MHz")));
+        }
+        let c = &self.config;
+        let plan = Plan::new(fft_size.clamp(16, 4096) as usize, c.rate, c.span_hz, c.dc_offset_hz);
+        let capture = c.capture.max(plan.fft_size).next_multiple_of(2048);
+        let sweep = Sweep { start_hz: start_mhz as f64 * 1e6, stop_hz: stop_mhz as f64 * 1e6, plan, capture };
+        self.stick.ensure_stream()?;
+        self.set_mode(Mode::Sweep(Arc::new(sweep)));
+        Ok(())
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        let mut current = lock(&self.mode);
+        *current = mode;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether work begun under `generation` is still wanted.
+    fn wanted(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Relaxed) == generation && self.sink.is_open() && !stopping()
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    // ---- the feeding thread ----------------------------------------------------------------
+
+    pub fn run(self: &Arc<Self>) {
+        let (jobs, inbox) = sync_channel::<Job>(JOBS);
+        let worker = {
+            let session = self.clone();
+            std::thread::Builder::new().name("fft".into()).spawn(move || session.process(inbox)).expect("thread")
+        };
+        while self.sink.is_open() && !stopping() {
+            let (generation, mode) = {
+                let mode = lock(&self.mode);
+                (self.generation.load(Ordering::SeqCst), mode.clone())
+            };
+            let result = match mode {
+                Mode::Idle => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    Ok(())
+                }
+                Mode::Live => self.live(generation),
+                Mode::Sweep(sweep) => {
+                    lock(&self.dsp).new_sweep();
+                    *lock(&self.pacer) = Pacer::new(self.config.max_sweeps);
+                    *lock(&self.stats) = Stats { since: now_ns(), ..Default::default() };
+                    *lock(&self.fault) = None;
+                    if sweep.stop_hz - sweep.start_hz <= self.config.span_hz as f64 {
+                        self.watch(generation, &sweep)
+                    } else {
+                        self.sweep_by_stick(generation, &sweep).and_then(|done| match done {
+                            true => Ok(()),
+                            false => self.sweep_by_host(generation, &sweep, &|job| {
+                                let _ = jobs.send(job); // waits only if JOBS steps behind
+                            }),
+                        })
+                    }
+                }
+            };
+            if let Err(error) = result {
+                if self.wanted(generation) {
+                    println!("{error}");
+                    self.send_error(&error);
+                    self.set_mode(Mode::Idle);
+                }
+            }
+        }
+        drop(jobs);
+        let _ = worker.join();
+        self.ended.store(true, Ordering::Release);
+    }
+
+    pub fn send_error(&self, error: &Error) {
+        let _ = self.sink.text(&json!({"type": "error", "message": error.0}).to_string());
+    }
+
+    /// Centres of a pass and the frequency tuned for each.
+    fn steps<'a>(&self, sweep: &'a Sweep, parity: i64) -> impl Iterator<Item = (f64, u64)> + 'a {
+        let plan = &sweep.plan;
+        let width = plan.keep as f64 * plan.bin_hz;
+        let count = ((sweep.stop_hz - sweep.start_hz) / width).ceil() as usize;
+        (0..count).map(move |i| {
+            let centre = sweep.start_hz + i as f64 * width + (plan.keep / 2) as f64 * plan.bin_hz;
+            (centre, (centre + (parity * plan.shift) as f64 * plan.bin_hz) as u64)
+        })
+    }
+
+    /// Alternate passes tune each step `shift` bins below/above its centre, so the DC notch never
+    /// sits on the same frequency twice in a row and can be filled from the previous pass.
+    fn sweep_by_host(&self, generation: u64, sweep: &Arc<Sweep>, submit: &dyn Fn(Job)) -> Result<()> {
+        let mut parity = -1;
+        loop {
+            for (index, (centre, tuned)) in self.steps(sweep, parity).enumerate() {
+                if !self.wanted(generation) {
+                    return Ok(());
+                }
+                if let Some(error) = lock(&self.fault).take() {
+                    return Err(error);
+                }
+                let begun = now_ns();
+                let start = self.stick.tune(tuned)? + self.config.settle(HOST_SETTLE_US);
+                let tuned_at = now_ns();
+                submit(Job { generation, sweep: sweep.clone(), start, index, centre, shift: parity * sweep.plan.shift });
+                // The next retune may start once the stick has captured this step. The bound
+                // covers a gap in the stream, which makes positions jump.
+                if let Some(captured) = self.stick.ring.time_of(start + sweep.capture as u64) {
+                    sleep_until(captured.min(tuned_at + 50_000_000));
+                }
+                let mut stats = lock(&self.stats);
+                stats.steps += 1;
+                stats.tune_ns += tuned_at - begun;
+            }
+            lock(&self.stats).passes += 1;
+            self.report(sweep, "PC-timed");
+            parity = -parity;
+        }
+    }
+
+    /// Processing thread for `sweep_by_host`: one step after the other, in order.
+    fn process(&self, inbox: Receiver<Job>) {
+        let mut iq: Vec<Iq> = Vec::new();
+        for job in inbox {
+            let cancelled = || self.stick.failed() || !self.wanted(job.generation);
+            let arrived = self.stick.ring.wait(job.start, job.sweep.capture, 1000, cancelled);
+            if cancelled() {
+                continue;
+            }
+            if arrived == Wait::Timeout {
+                *lock(&self.fault) = Some(Error("no samples from the stick".into()));
+                continue;
+            }
+            iq.resize(job.sweep.capture, [0; 2]);
+            if arrived == Wait::Lost || !self.stick.ring.copy(job.start, &mut iq) {
+                lock(&self.stats).lost += 1; // a gap in the stream fell into this step
+                continue;
+            }
+            self.sweep_row(&job.sweep, &iq, job.index, job.centre, job.shift);
+        }
+    }
+
+    fn sweep_row(&self, sweep: &Sweep, iq: &[Iq], index: usize, centre: f64, shift: i64) {
+        let begun = now_ns();
+        let send = lock(&self.pacer).send(index, begun);
+        let mut dsp = lock(&self.dsp);
+        if let Some(row) = dsp.sweep_row(&sweep.plan, iq, centre, shift, self.config.dc_offset_hz != 0.0, send) {
+            let _ = self.sink.binary(row); // an error closes the sink, which ends the session
+        }
+        drop(dsp);
+        self.worked(begun);
+    }
+
+    fn worked(&self, begun: i64) {
+        let took = now_ns() - begun;
+        let mut stats = lock(&self.stats);
+        stats.rows += 1;
+        stats.work_ns += took;
+        stats.worst_work_ns = stats.worst_work_ns.max(took);
+    }
+
+    /// The stick repeats the list by itself: one pass with the notch below each centre, one above.
+    /// False if this computer has to do the retuning instead.
+    fn sweep_by_stick(&self, generation: u64, sweep: &Arc<Sweep>) -> Result<bool> {
+        if !self.stick.use_sweep.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let list: Vec<(f64, u64, i64)> = [-1, 1]
+            .into_iter()
+            .flat_map(|parity| self.steps(sweep, parity).map(move |(centre, hz)| (centre, hz, parity * sweep.plan.shift)))
+            .collect();
+        let hz: Vec<u64> = list.iter().map(|s| s.1).collect();
+        let refused = |why: &str| {
+            println!("stick-timed sweep not usable ({why}); retuning from this computer instead");
+            Ok(false)
+        };
+        if hz.len() > STICK_STEPS {
+            return refused("the range has too many steps");
+        }
+        let settle = self.config.settle_us.map_or(STICK_SETTLE, |_| self.config.settle(0) as u32).clamp(256, 32768);
+        if let Err(e) = self.stick.sweep_start(&hz, sweep.capture as u32, settle) {
+            // If the stream died meanwhile, run() starts over and revives it.
+            return if self.stick.failed() { Ok(true) } else { refused(&e.0) };
+        }
+        let result = self.receive_steps(generation, sweep, &list);
+        self.stick.sweep_stop()?;
+        if let Err(e) = result {
+            self.stick.use_sweep.store(false, Ordering::Relaxed); // started but silent: don't try again
+            return refused(&e.0);
+        }
+        Ok(true)
+    }
+
+    fn receive_steps(&self, generation: u64, sweep: &Sweep, list: &[(f64, u64, i64)]) -> Result<()> {
+        let mut iq: Vec<Iq> = vec![[0; 2]; sweep.capture];
+        let mut last_step = now_ns();
+        while self.wanted(generation) && !self.stick.failed() {
+            let Some((position, step, retune_us)) = self.stick.ring.next_step() else {
+                if now_ns() - last_step > 1_000_000_000 {
+                    return Err(Error("no steps for a second".into()));
+                }
+                std::thread::sleep(Duration::from_micros(100));
+                continue;
+            };
+            last_step = now_ns();
+            let Some(&(centre, _, shift)) = list.get(step as usize) else { continue };
+            {
+                let mut stats = lock(&self.stats);
+                stats.steps += 1;
+                stats.tune_ns += retune_us as i64 * 1000;
+                stats.passes += ((step as usize + 1) % (list.len() / 2) == 0) as u32;
+            }
+            if self.stick.ring.copy(position, &mut iq) {
+                self.sweep_row(sweep, &iq, step as usize % (list.len() / 2), centre, shift);
+            } else {
+                lock(&self.stats).lost += 1;
+            }
+            self.report(sweep, "stick-timed");
+        }
+        Ok(()) // after a failure run() starts the sweep again, which revives the stream
+    }
+
+    /// A sweep range that fits in one tuning: tune once and analyse the stream window after
+    /// window, so short bursts (video, telemetry, Wi-Fi packets) show up. A wide sweep sees each
+    /// frequency for 0.4 ms per pass; this sees all of the signal unless the computer is too slow.
+    fn watch(&self, generation: u64, sweep: &Sweep) -> Result<()> {
+        let plan = &sweep.plan;
+        let ring = self.stick.ring;
+        let margin = DC_GUARD_HZ + 2.0 * plan.bin_hz;
+        // Put the DC notch just above the range when the range is narrow enough, else mid-range.
+        let above = sweep.stop_hz + margin;
+        let fits = above - self.config.span_hz as f64 / 2.0 <= sweep.start_hz;
+        let tuned = if fits { above } else { (sweep.start_hz + sweep.stop_hz) / 2.0 };
+        let tuned = (tuned / plan.bin_hz).round_ties_even() * plan.bin_hz;
+        let size = (self.config.watch_samples / plan.fft_size * plan.fft_size).max(plan.fft_size);
+        let mut iq: Vec<Iq> = vec![[0; 2]; size];
+        'tune: while self.wanted(generation) {
+            let mut start = self.stick.tune(tuned as u64)? + self.config.settle(HOST_SETTLE_US);
+            let (mut since, mut rows, mut worked) = (now_ns(), 0u32, 0);
+            while self.wanted(generation) {
+                let cancelled = || self.stick.failed() || !self.wanted(generation);
+                match ring.wait(start, size, 1000, cancelled) {
+                    Wait::Timeout if cancelled() => continue 'tune, // tune() revives the stream
+                    Wait::Timeout => return Err(Error("no samples from the stick".into())),
+                    Wait::Lost => continue 'tune,
+                    Wait::Ready => {}
+                }
+                if !ring.copy(start, &mut iq) {
+                    continue 'tune;
+                }
+                let begun = now_ns();
+                let mut dsp = lock(&self.dsp);
+                let _ = self.sink.binary(dsp.watch_row(plan, &iq, tuned, self.config.watch_detector));
+                drop(dsp);
+                worked += now_ns() - begun;
+                rows += 1;
+                start += size as u64;
+                if ring.position() > start + crate::ring::CAPACITY / 4 {
+                    start = ring.position(); // too slow for everything: skip to the present
+                }
+                let elapsed = now_ns() - since;
+                if elapsed >= 2_000_000_000 {
+                    let rate = rows as f64 * 1e9 / elapsed as f64;
+                    println!(
+                        "single tuning: {rate:.0} rows/s, {:.0}% of the signal analysed ({:?} of {:.1} ms per row), FFT+send {:.2} ms",
+                        100.0 * rate * size as f64 / self.config.rate as f64,
+                        self.config.watch_detector,
+                        size as f64 / self.config.rate as f64 * 1e3,
+                        worked as f64 / rows as f64 / 1e6
+                    );
+                    (since, rows, worked) = (now_ns(), 0, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Display snapshots, not a continuous stream. See Dsp::live for the offset tuning.
+    fn live(&self, generation: u64) -> Result<()> {
+        let (n, rate) = (self.config.capture, self.config.rate);
+        let bin_hz = rate as f64 / n as f64;
+        let offset = (self.config.dc_offset_hz / bin_hz).round_ties_even() as i64;
+        let mut iq: Vec<Iq> = vec![[0; 2]; n];
+        let mut side = -1;
+        lock(&self.dsp).new_live();
+        while self.wanted(generation) {
+            let centre = self.centre.load(Ordering::Relaxed);
+            let start = self.stick.tune((centre as f64 + (side * offset) as f64 * bin_hz) as u64)? + self.config.settle(HOST_SETTLE_US);
+            let cancelled = || self.stick.failed() || !self.wanted(generation);
+            match self.stick.ring.wait(start, n, 1000, cancelled) {
+                Wait::Timeout if !cancelled() => return Err(Error("no samples from the stick".into())),
+                Wait::Ready if self.stick.ring.copy(start, &mut iq) => {}
+                _ => continue,
+            }
+            let _ = self.sink.binary(lock(&self.dsp).live(&iq, rate, centre, side, offset));
+            side = -side;
+            std::thread::sleep(Duration::from_micros(16_667));
+        }
+        Ok(())
+    }
+
+    /// Every 2 s: where a sweep step's time goes.
+    fn report(&self, sweep: &Sweep, how: &str) {
+        let now = now_ns();
+        let mut stats = lock(&self.stats);
+        let elapsed = now - stats.since;
+        if elapsed < 2_000_000_000 || stats.steps == 0 {
+            return;
+        }
+        let s = std::mem::replace(&mut *stats, Stats { since: now, ..Default::default() });
+        drop(stats);
+        let ms = |ns: i64, n: u32| ns as f64 / n.max(1) as f64 / 1e6;
+        let shape = lock(&self.dsp).flat_range(sweep.plan.fft_size);
+        println!(
+            "{:.1} sweeps/s ({how}), per step {:.2} ms: retune {:.2} ms, FFT+send {:.3} ms alongside (worst {:.2}); lost {}, behind {}, restarts {}{}",
+            s.passes as f64 * 1e9 / elapsed as f64,
+            ms(elapsed, s.steps),
+            ms(s.tune_ns, s.steps),
+            ms(s.work_ns, s.rows),
+            s.worst_work_ns as f64 / 1e6,
+            s.lost,
+            self.stick.ring.marks_lost.load(Ordering::Relaxed),
+            self.stick.restarts.load(Ordering::Relaxed),
+            shape.map_or(String::new(), |(a, b)| format!("; filter shape removed {a:.1}..{b:.1} dB"))
+        );
+    }
+}
