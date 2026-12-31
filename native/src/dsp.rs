@@ -453,10 +453,10 @@ mod tests {
     fn plans_match_the_page() {
         let p = Plan::new(1024, 40_000_000, 35_000_000, 2e6);
         assert_eq!((p.fft_size, p.bin_hz, p.keep, p.shift), (2048, 19531.25, 1792, 51));
-        let p = Plan::new(1024, 80_000_000, 70_000_000, 2e6);
-        assert_eq!((p.fft_size, p.bin_hz, p.keep), (4096, 19531.25, 3584));
+        let p = Plan::new(1024, 80_000_000, 45_000_000, 2e6);
+        assert_eq!((p.fft_size, p.bin_hz, p.keep), (4096, 19531.25, 2304));
         for fft in 16..=4096 {
-            for (rate, span) in [(40_000_000, 35_000_000), (80_000_000, 70_000_000)] {
+            for (rate, span) in [(40_000_000, 35_000_000), (80_000_000, 45_000_000)] {
                 let p = Plan::new(fft, rate, span, 2e6);
                 assert!(p.keep > 0 && p.shift >= 0 && p.keep / 2 + (p.shift as usize) < p.fft_size / 2);
                 // The two passes' notches must not overlap, or one would be filled from the other.

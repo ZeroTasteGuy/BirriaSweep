@@ -71,7 +71,7 @@ sweeps the whole band once for up to 1.5 s before it starts.
 between two FFTs; now at most 6 dB.
 
 **Narrow ranges.** A range that fits in one tuning is watched without a gap, with the DC notch just
-outside it. That works up to about 17 MHz (34 MHz at 80 MS/s). Wider ones alternate between two
+outside it. That works up to about 17 MHz (21 MHz at 80 MS/s). Wider ones alternate between two
 tunings that show each other's notch, where the Python bridge drew a line across 0.8 MHz.
 
 A signal inside the DC notch (0.8 MHz around each tuned frequency, moved between passes) is filled

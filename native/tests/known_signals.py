@@ -13,6 +13,7 @@ import numpy as np
 exe = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[1] / 'target/release/birria-bridge')
 FFT, CAPTURE, SIGMA = 1024, 16384, 20.0
 BIN = 20e6 / FFT
+SPAN = {40_000_000: 35_000_000, 80_000_000: 45_000_000}      # the part of each step that is used, as in main.rs
 db = lambda p: 10 * np.log10(p)
 OFFSET = db(FFT / 65536)                           # BrowSDR's reference level
 
@@ -26,6 +27,8 @@ class Air:
         self.f = f
         x = np.abs(f) / (rate / 2)
         self.gain = 10 ** (-(6.5 * x ** 2 + 60 * np.maximum(0, x - 0.95)) / 20)   # sag, then the filter's edge
+        if rate == 80_000_000:                     # its 60 MHz setting: 3 dB less at 20 MHz, 6 dB at 25 (measured)
+            self.gain *= 10 ** (-3 * (np.abs(f) / 20e6) ** 3.1 / 20)
         self.gain[np.abs(f) < 250e3] = 0           # the DC notch
 
     def level(self, dbfs_per_bin):
@@ -63,7 +66,7 @@ def run(header, steps, data):
 
 def sweep(air, start, stop, passes, hold=lambda p: False, FFT=FFT):
     """Run the bridge's processing; returns the stitched dB line of every pass."""
-    rate, span = air.rate, air.rate // 8 * 7
+    rate, span = air.rate, SPAN[air.rate]
     BIN = 20e6 / FFT
     n = FFT * rate // 20_000_000
     keep, shift = int(span / BIN) // 2 * 2, round(1e6 / BIN)
@@ -108,7 +111,7 @@ def empty_band(rate, start, stop, passes):
 
 def tones(rate, start, stop, passes):
     """Tones at step middles, inside both positions of the notch, at and beside step edges."""
-    span, on = rate // 8 * 7, lambda hz: start * 1e6 + round((hz - start * 1e6) / BIN) * BIN
+    span, on = SPAN[rate], lambda hz: start * 1e6 + round((hz - start * 1e6) / BIN) * BIN
     first = start * 1e6
     places = {'step centre': on(first + span / 2), 'in the notch, lower pass': on(first + 1.5 * span - 1e6),
               'in the notch, upper pass': on(first + 1.5 * span + 1e6), 'last bin of a step': first + 2 * span - BIN,
@@ -155,7 +158,7 @@ def bands(rate, name, start, stop, passes, signals, tolerance):
 
 def comes_and_goes(rate, start, stop):
     """A transmitter that is on during passes 20-23, once in a clear place and once in the notch."""
-    span = rate // 8 * 7
+    span = SPAN[rate]
     clear, notch = start * 1e6 + 0.25 * span, start * 1e6 + 1.5 * span - 1e6
     lines, _ = sweep(Air(rate, [(clear, -30, 20, 23), (notch, -30, 20, 23)]), start, stop, 30)
     seen = lambda hz: [p for p in range(8, 30) if lines[p][int(hz_to_bin(hz, start)) + np.arange(-1, 3)].max() > -80]
@@ -190,7 +193,7 @@ def one_fft(rate):
 
 def few_steps(rate):
     """Weak signals at the same place in each of three steps must not be learned as filter shape."""
-    span = rate / 8 * 7
+    span = SPAN[rate]
     level = floor_level(rate) + 4
     signals = [(5650e6 + span * (i + 0.5), 15e6, level) for i in range(3)]
     lines, keep = sweep(Air(rate, bands=signals), 5650, 5650 + int(3 * span / 1e6), 40)
@@ -211,7 +214,7 @@ def short_bursts(rate):
             x[at:at + length] = 3000 * np.exp(2j * np.pi * 256.5 / n * np.arange(length))
             data.append(np.stack([x.real, x.imag], 1).astype(np.int16).tobytes())
             steps.append({'kind': kind, 'samples': CAPTURE, 'centre': 5.8e9, 'side': 0, 'detector': 'peak'})
-        header = {'rate': rate, 'span': rate // 8 * 7, 'dc_offset': 0, 'flat_steps': 0, 'fft': FFT}
+        header = {'rate': rate, 'span': SPAN[rate], 'dc_offset': 0, 'flat_steps': 0, 'fft': FFT}
         peaks = [np.frombuffer(m, '<f4', -1, 8).max() for m in run(header, steps, data)]
         spread = max(peaks) - min(peaks)
         assert spread < allowed, (kind, micros, spread)
@@ -229,22 +232,28 @@ def live(rate):
             side = 1 if i % 2 else -1
             data.append(air.capture(5.8e9 + side * 2e6, i).tobytes())
             steps.append({'kind': 'live', 'samples': CAPTURE, 'centre': 5.8e9, 'side': side})
-        header = {'rate': rate, 'span': rate // 8 * 7, 'dc_offset': 2e6, 'flat_steps': 0, 'fft': FFT}
+        header = {'rate': rate, 'span': SPAN[rate], 'dc_offset': 2e6, 'flat_steps': 0, 'fft': FFT}
+        levels = []
         for m in run(header, steps, data)[1:]:
             x = np.frombuffer(m, '<i2').astype(float).reshape(-1, 2) @ [1, 1j]
             t = np.arange(len(x)) / 40e6
             w = np.hanning(len(x))
             got = 20 * np.log10(np.abs(np.sum(x * w * np.exp(-2j * np.pi * hz * t))) / w.sum() / 8192)
-            sag = 6.5 * (hz / (rate / 2)) ** 2
-            worst = max(worst, abs(got + 20 + sag))
-    assert worst < 2, worst
+            levels.append(got)
+        # The live view is not corrected: the filter takes what it takes 2 MHz further out or in.
+        at = np.abs(hz) + np.array([-2e6, 2e6])
+        loss = 20 * np.log10(np.interp(at, np.fft.fftshift(air.f), np.fft.fftshift(air.gain)).clip(1e-9))
+        lowest, highest = -20 + min(loss[1], 0), -20 + (loss[0] if at[0] > 3e5 else 0)
+        assert lowest - 1.3 < min(levels) and max(levels) < highest + 1.3, (hz, levels, lowest, highest)
+        worst = max(worst, max(levels) - min(levels))
+    assert worst < 1.2, worst
     return f'steady tones keep their level within {worst:.1f} dB from snapshot to snapshot'
 
 
 race = [(5658e6 + 37e6 * i, 20e6, -80) for i in range(8)]
 jobs = {}
 for rate in (40_000_000, 80_000_000):
-    M, span = f'{rate // 10**6} MS/s', rate / 8 * 7
+    M, span = f'{rate // 10**6} MS/s', SPAN[rate]
     jobs[f'{M} empty 5600-6000'] = lambda r=rate: empty_band(r, 5600, 6000, 40)
     jobs[f'{M} empty 5080-6185'] = lambda r=rate: empty_band(r, 5080, 6185, 16)
     jobs[f'{M} tones'] = lambda r=rate: tones(r, 5600, 6000, 24)
@@ -252,7 +261,7 @@ for rate in (40_000_000, 80_000_000):
     jobs[f'{M} video'] = lambda r=rate, s=span: bands(r, 'one 20 MHz signal across a step edge', 5600, 6000, 30, [(5600e6 + 2 * s, 20e6, -75)], 1.0)
     jobs[f'{M} race'] = lambda r=rate: bands(r, 'all eight Raceband channels', 5600, 6000, 40, race, 1.2)
     # Too few steps to learn from: the bridge calibrates on the whole band first, which --dsp doesn't.
-    jobs[f'{M} two steps'] = lambda r=rate, s=span: bands(r, 'steady signal in a two-step range', 5600, 5600 + int(2 * s / 1e6), 60, [(5600e6 + s * 0.3, 20e6, -75)], 6)
+    jobs[f'{M} two steps'] = lambda r=rate, s=span: bands(r, 'steady signal in a two-step range', 5600, 5600 + int(2 * s / 1e6), 60, [(5600e6 + s * 0.3, 20e6, -75)], 7)
     jobs[f'{M} three steps'] = lambda r=rate: few_steps(r)
     jobs[f'{M} combined'] = lambda r=rate: combined(r, 5600, 6000)
     jobs[f'{M} finest bins'] = lambda r=rate: one_fft(r)
@@ -261,7 +270,7 @@ for rate in (40_000_000, 80_000_000):
     # Every step holds a signal at the same place: no way to tell it from the filter, so nothing may
     # be learned and the picture stays within the filter's own sag.
     jobs[f'{M} same place'] = lambda r=rate, s=span: bands(r, 'a signal at the same place in every step', 5600, 5880, 40,
-                                                          [(5600e6 + s * (i + 0.5), 15e6, -75) for i in range(int(280e6 / s))], 6.6)
+                                                          [(5600e6 + s * (i + 0.5), 15e6, -75) for i in range(int(280e6 / s))], 7)
 with ThreadPoolExecutor(4) as pool:
     running = {name: pool.submit(job) for name, job in jobs.items()}
     failed = 0

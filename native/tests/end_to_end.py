@@ -150,10 +150,12 @@ def wide(scheduler):
     page = Page(b.port)
     page.send(cmd='sweep', startMHz=5080, stopMHz=6185, fftSize=1024)
     rows = [m for m in page.collect(4) if isinstance(m, bytes)][300:]
-    clean = sum(sorted(levels(r))[1792] < -100 for r in rows)
+    assert {struct.unpack_from('<Q', r)[0] for r in rows} == {5_080_000_000 + 45_000_000 * i for i in range(25)}
+    assert all(len(r) == 8 + 4 * 2304 for r in rows)
+    clean = sum(sorted(levels(r))[1152] < -100 for r in rows)
     assert clean > 0.98 * len(rows), (clean, len(rows))
     rate = page.rates[-1]
-    assert rate['sweepsPerSecond'] > 60, rate
+    assert rate['sweepsPerSecond'] > 38, rate
     b.stop()
     print(f'80 MS/s, {scheduler}: {rate["sweepsPerSecond"]} sweeps/s sent as {rate["rowsPerSecond"]}, {clean} of {len(rows)} rows clean')
 
@@ -218,7 +220,7 @@ def files():
     print('page files, path checks, second instance: ok')
 
 
-def mocked(name, env, expect, *args, seconds=3):
+def mocked(name, env, expect, *args, seconds=3, steps=12):
     b = Bridge('--lib', mock, *args, env=env)
     page = Page(b.port)
     page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
@@ -227,18 +229,19 @@ def mocked(name, env, expect, *args, seconds=3):
     assert len(rows) == len(messages), messages[-1]
     page.send(cmd='freq', hz=5_800_000_000)
     page.send(cmd='rx')
-    assert any(len(m) == 65536 for m in page.collect(1)), name
+    assert any(len(m) == (32768 if '80' in args else 65536) for m in page.collect(1)), name
     page.send(cmd='gain', lna=9, lpf=4, digital=0)
     while not isinstance(m := page.receive(), dict): pass
     assert m['type'] == 'error'
     out, took = b.stop()
     assert 'FW_TUNE=1' in out and all(e in out for e in expect), out
-    print(f'mock driver, {name}: {len(rows) / 12 / seconds:.1f} sweeps/s, closed in {took:.2f} s')
+    print(f'mock driver, {name}: {len(rows) / steps / seconds:.1f} sweeps/s, closed in {took:.2f} s')
 
 
 tests = [lambda: fake_stick('host'), lambda: fake_stick('stick'), lambda: wide('host'), lambda: wide('stick'), closed_console, overruns, stalled_page, files]
 if mock:
     tests += [lambda: mocked('stick-timed', {}, ['stick-timed']),
+              lambda: mocked('80 MS/s', {}, ['stick-timed'], '--rate', '80', steps=9),
               lambda: mocked('sweep refused', {'MOCK_SWEEP': 'fail'}, ['not usable', 'PC-timed']),
               lambda: mocked('sweep silent', {'MOCK_SWEEP': 'silent'}, ['no steps from the stick', 'PC-timed'], seconds=6),
               lambda: mocked('overruns', {'MOCK_OVERRUN_MS': '1500'}, ['firmware state 9', 'stream restarted']),
