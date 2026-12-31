@@ -284,9 +284,16 @@ impl Ring {
     /// Next step of a stick-timed sweep: (position, step index, retune time in microseconds).
     /// One consumer at a time.
     pub fn next_step(&self) -> Option<(u64, u32, u32)> {
-        let n = self.marks_out.load(Ordering::Relaxed);
-        if n == self.marks_in.load(Ordering::Acquire) {
+        let mut n = self.marks_out.load(Ordering::Relaxed);
+        let newest = self.marks_in.load(Ordering::Acquire);
+        if n == newest {
             return None;
+        }
+        // A computer that is too slow has to skip steps. Falling further and further behind would
+        // end where every step is overwritten just before its turn, and nothing gets through.
+        if newest - n > MARKS / 4 {
+            self.marks_lost.fetch_add(newest - 1 - n, Ordering::Relaxed);
+            n = newest - 1;
         }
         let mark = &self.marks[(n % MARKS) as usize];
         let found = (
@@ -323,6 +330,22 @@ mod tests {
         assert!(out.iter().enumerate().all(|(i, s)| s[0] as u64 == (start + i as u64) % 8191));
         assert!(!ring.copy(0, &mut out), "overwritten");
         assert!(!ring.copy(n - 10, &mut out), "not there yet");
+    }
+
+    #[test]
+    fn a_slow_reader_skips_ahead() {
+        let ring = Ring::new(80_000_000);
+        let block = vec![[1i16; 2]; 32768];
+        let mut out = block.clone();
+        let mut good = 0;
+        for i in 0..2000u32 {
+            unsafe { ring.step(block.as_ptr().cast(), block.len(), i % 9, 0) };
+            if i % 2 == 0 {
+                let (position, ..) = ring.next_step().unwrap(); // half as fast as the stick
+                good += ring.copy(position, &mut out) as u32;
+            }
+        }
+        assert_eq!(good, 1000);
     }
 
     #[test]

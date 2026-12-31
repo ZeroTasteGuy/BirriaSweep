@@ -102,7 +102,7 @@ struct Job {
 /// Decides which sweeps are sent when the stick is faster than a page can draw. Always a whole
 /// number of sweeps per message: a changing number would make the noise floor flicker.
 struct Pacer {
-    /// Sweeps and rows since the page was last told.
+    /// Steps processed and sent since the page was last told.
     swept: u32,
     sent: u32,
     told: i64,
@@ -126,8 +126,6 @@ impl Pacer {
             // The first step of the first pass comes here too, which does no harm.
             self.pass = self.pass.wrapping_add(1);
             self.passes += 1;
-            self.swept += 1;
-            self.sent += (self.pass % self.every == 0) as u32;
             let elapsed = now - self.since;
             if elapsed > 500_000_000 {
                 let ratio = self.passes as f64 * 1e9 / elapsed as f64 / self.max; // infinite for 0
@@ -138,16 +136,19 @@ impl Pacer {
             }
         }
         self.last_index = index;
-        self.pass % self.every == 0
+        let send = self.pass % self.every == 0;
+        self.swept += 1;
+        self.sent += send as u32;
+        send
     }
 
     /// Once a second: sweeps and rows per second, for the page.
-    fn rate(&mut self, now: i64) -> Option<String> {
+    fn rate(&mut self, now: i64, steps: usize) -> Option<String> {
         let elapsed = (now - self.told) as f64 / 1e9;
         if elapsed < 1.0 {
             return None;
         }
-        let per_second = |n: u32| (n as f64 / elapsed * 10.0).round() / 10.0;
+        let per_second = |n: u32| (n as f64 / steps as f64 / elapsed * 10.0).round() / 10.0;
         let message = json!({"type": "rate", "sweepsPerSecond": per_second(self.swept), "rowsPerSecond": per_second(self.sent)});
         (self.swept, self.sent, self.told) = (0, 0, now);
         Some(message.to_string())
@@ -164,7 +165,6 @@ struct Stats {
     work_ns: i64,
     worst_work_ns: i64,
     lost: u32,
-    passes: u32,
 }
 
 /// Pause before tuning again after lost samples: a computer that is too slow must not flood the stick.
@@ -426,7 +426,6 @@ impl Session {
                 stats.steps += 1;
                 stats.tune_ns += tuned_at - begun;
             }
-            lock(&self.stats).passes += 1;
             self.report(sweep, "PC-timed");
             parity = -parity;
         }
@@ -459,7 +458,7 @@ impl Session {
         let (send, rate) = {
             let mut pacer = lock(&self.pacer);
             let send = pacer.send(index, begun) || sweep.count == 1; // every row of a single tuning counts
-            (send && !sweep.calibration, pacer.rate(begun))
+            (send && !sweep.calibration, pacer.rate(begun, sweep.count))
         };
         if let Some(rate) = rate.filter(|_| !sweep.calibration) {
             let _ = self.sink.text(&rate);
@@ -542,7 +541,6 @@ impl Session {
                 let mut stats = lock(&self.stats);
                 stats.steps += 1;
                 stats.tune_ns += retune_us as i64 * 1000;
-                stats.passes += ((step as usize + 1) % (list.len() / 2) == 0) as u32;
             }
             if self.stick.ring.copy(position, &mut iq) {
                 self.sweep_row(sweep, &iq, step as usize % (list.len() / 2), centre, shift);
@@ -667,7 +665,7 @@ impl Session {
         let shape = lock(&self.dsp).flat_range(sweep.plan.fft_size);
         log!(
             "{:.1} sweeps/s ({how}), per step {:.2} ms: retune {:.2} ms, FFT+send {:.3} ms alongside (worst {:.2}); lost {}, behind {}, restarts {}{}",
-            s.passes as f64 * 1e9 / elapsed as f64,
+            s.steps as f64 / sweep.count as f64 * 1e9 / elapsed as f64,
             ms(elapsed, s.steps),
             ms(s.tune_ns, s.steps),
             ms(s.work_ns, s.rows),
