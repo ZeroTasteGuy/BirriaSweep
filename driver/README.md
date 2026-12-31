@@ -44,3 +44,22 @@ them to `1` unless you set one yourself; an empty value switches it off, for exa
 Editing `firmware/iq_stream.S` requires an `nds32le-elf` binutils 2.42 toolchain. Once you have
 it, run `python tools/rebuild_firmware.py` to regenerate `mt7921_image.h`. The shipped image is
 byte-identical to what this toolchain produces from the patched source.
+
+## On-chip sweep
+
+`birriasdr_sweep_start()` / `birriasdr_sweep_stop()` (see `include/birriasdr.h` in the patched
+driver) let the stick step through up to 64 frequencies by itself. The PC sends nothing during
+the sweep. Retune and settling samples are dropped on the stick, and each packet carries its
+step number in the event header. A small random delay per pass keeps the sweep from staying in
+step with periodic signals such as Wi-Fi beacons.
+
+Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s,
+start the sweep soon after the stream, because retuning from the PC can overrun it.
+
+## Building the firmware without a toolchain
+
+`python driver/tools/nds32asm.py firmware/iq_stream.S src/chips/mt7921_image.h` assembles the
+subset of NDS32 this program uses. With `--check` it compares instead of writing. It reproduces
+the previously shipped image byte for byte. `python driver/tools/emu.py firmware/iq_stream.S`
+runs the program against a modelled sample source, RF bus and USB DMA: run it before loading a
+changed firmware.
