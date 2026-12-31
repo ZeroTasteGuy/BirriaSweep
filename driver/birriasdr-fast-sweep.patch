@@ -464,10 +464,22 @@ index 69745b5..ea339ab 100644
      .size _start, .-_start
  
 diff --git a/include/birriasdr.h b/include/birriasdr.h
-index efaf5e6..b93e049 100644
+index efaf5e6..b1c6e03 100644
 --- a/include/birriasdr.h
 +++ b/include/birriasdr.h
-@@ -350,6 +350,22 @@ int birriasdr_read_async(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callbac
+@@ -277,8 +277,9 @@ int birriasdr_get_tuner_gains(birriasdr_dev_t *dev, int *gains, size_t capacity)
+  */
+ int birriasdr_set_agc_mode(birriasdr_dev_t *dev, int enabled);
+ 
+-/** Select a nominal 40 or experimental 80 MHz receive filter while idle.
+- * The wider filter requires the MT7961 80 MSps opt-in and an 80 MSps rate.
++/** Select a nominal 40 or experimental 60 or 80 MHz receive filter while idle.
++ * 60 MHz suits sweeps at 80 MSps: use the middle 45 MHz of each step, so that
++ * strong signals outside it do not fold back as ghosts. The wider filters require the MT7961 80 MSps opt-in and an 80 MSps rate.
+  * Set the filter back to 40 MHz before reducing the sample rate. These are
+  * filter profiles, not calibrated flat-passband or anti-alias guarantees.
+  */
+@@ -350,6 +351,22 @@ int birriasdr_read_async(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callbac
   */
  int birriasdr_cancel_async(birriasdr_dev_t *dev);
  
@@ -544,6 +556,32 @@ index d7357e9..a555ed2 100644
  };
  
  /* Apply the externally checked 80 MSps tap clock after the RF/filter bootstrap.
+diff --git a/src/chips/mt7921_filter.c b/src/chips/mt7921_filter.c
+index 69ce00f..b42cda9 100644
+--- a/src/chips/mt7921_filter.c
++++ b/src/chips/mt7921_filter.c
+@@ -86,7 +86,11 @@ int mt_restore_filter(birriasdr_dev_t *dev)
+ int mt_configure_filter(birriasdr_dev_t *dev)
+ {
+     uint32_t before[4];
+-    unsigned code=dev->bandwidth==80000000 ? 2u : 1u;
++    unsigned code=dev->bandwidth>40000000 ? 2u : 1u;
++    /* 60 MHz: the 40 MHz analog filter in front of the 80 MHz digital one. Measured on
++     * a Wi-Fi beacon at 80 MSps: signals 55 MHz off centre fold back about 26 dB down
++     * (16 dB with both wide), for 3 dB less at +/-20 MHz and 6 dB less at +/-25 MHz. */
++    unsigned analog=dev->bandwidth==60000000 ? 1u : code;
+     if (dev->rate != 40000000 && !(dev->rate==80000000 && (dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_80MSPS)))
+         return BIRRIASDR_ERROR_UNSUPPORTED;
+     if (code==2 && (dev->rate!=80000000 || !(dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_80MSPS)))
+@@ -98,7 +102,7 @@ int mt_configure_filter(birriasdr_dev_t *dev)
+     memcpy(dev->mt7921.filter_baseline, before, sizeof(before));
+     dev->mt7921.filter_saved = true;
+     for (unsigned i = 0; i < 4; ++i) {
+-        int result = filter_write(dev, i, code << (i < 2 ? 30 : 24));
++        int result = filter_write(dev, i, i < 2 ? analog << 30 : code << 24);
+         if (result < 0)
+             return mt_restore_filter(dev) < 0 ? BIRRIASDR_ERROR_STATE : result;
+     }
 diff --git a/src/chips/mt7921_image.h b/src/chips/mt7921_image.h
 index 9de18bd..0556521 100644
 --- a/src/chips/mt7921_image.h
@@ -1263,7 +1301,7 @@ index 6315a8f..88b5680 100644
          return BIRRIASDR_ERROR_STATE;
      return result;
 diff --git a/src/device.c b/src/device.c
-index de0f6bb..b514b5b 100644
+index de0f6bb..b7a5926 100644
 --- a/src/device.c
 +++ b/src/device.c
 @@ -89,10 +89,16 @@ int birriasdr_open_ex(birriasdr_dev_t **out, uint32_t index, uint32_t flags)
@@ -1304,6 +1342,15 @@ index de0f6bb..b514b5b 100644
          if (!(dev->backend->capabilities & BIRRIASDR_CAP_LIVE_TUNING) ||
              !dev->backend->change_frequency) {
              result = BIRRIASDR_ERROR_UNSUPPORTED;
+@@ -217,7 +229,7 @@ int birriasdr_set_sample_rate(birriasdr_dev_t *dev, uint32_t rate)
+     if (!dev) return BIRRIASDR_ERROR_INVALID;
+     pthread_mutex_lock(&dev->control_mutex);
+     result=require_idle(dev);
+-    if (!result && rate==40000000 && dev->bandwidth==80000000)
++    if (!result && rate==40000000 && dev->bandwidth>40000000)
+         result=BIRRIASDR_ERROR_UNSUPPORTED;
+     if (!result && rate==80000000 && !(dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_80MSPS))
+         result=BIRRIASDR_ERROR_UNSUPPORTED;
 @@ -250,6 +262,8 @@ static int set_gain_locked(birriasdr_dev_t *dev, bool manual,
      BS_TRY(dev->backend->validate(dev->frequency, dev->rate, gain));
      if (state == BS_RUNNING) {
@@ -1313,6 +1360,17 @@ index de0f6bb..b514b5b 100644
          if (!(dev->backend->capabilities & BIRRIASDR_CAP_LIVE_GAIN) ||
              !dev->backend->change_gain)
              return BIRRIASDR_ERROR_UNSUPPORTED;
+@@ -350,8 +364,8 @@ int birriasdr_set_tuner_bandwidth(birriasdr_dev_t *dev, uint32_t bandwidth)
+     pthread_mutex_lock(&dev->control_mutex);
+     int result=require_idle(dev);
+     if (!result && (dev->backend->chipset!=BIRRIASDR_CHIP_MT7921 ||
+-        (bandwidth!=40000000 && bandwidth!=80000000))) result=BIRRIASDR_ERROR_UNSUPPORTED;
+-    if (!result && bandwidth==80000000 && (dev->rate!=80000000 ||
++        (bandwidth!=40000000 && bandwidth!=60000000 && bandwidth!=80000000))) result=BIRRIASDR_ERROR_UNSUPPORTED;
++    if (!result && bandwidth!=40000000 && (dev->rate!=80000000 ||
+         !(dev->open_flags&BIRRIASDR_OPEN_EXPERIMENTAL_80MSPS))) result=BIRRIASDR_ERROR_UNSUPPORTED;
+     if (!result) dev->bandwidth=bandwidth;
+     pthread_mutex_unlock(&dev->control_mutex);
 @@ -475,3 +489,69 @@ int birriasdr_read_sync(birriasdr_dev_t *dev, int16_t *iq, uint32_t count, uint3
          return BIRRIASDR_ERROR_PROTOCOL;
      return result;
@@ -1606,7 +1664,7 @@ index 834fda9..feeb2da 100644
          free(reader);
          return BIRRIASDR_ERROR_IO;
 diff --git a/tests/test_core.c b/tests/test_core.c
-index 384010d..3d09031 100644
+index 384010d..7bfeecb 100644
 --- a/tests/test_core.c
 +++ b/tests/test_core.c
 @@ -169,7 +169,7 @@ static void test_all_sample_values(void)
@@ -1618,3 +1676,30 @@ index 384010d..3d09031 100644
      for (size_t i = 0; i < sizeof(mt7921_image); i += 4) {
          uint32_t bits = state & 0x10921111, parity = 0;
          while (bits) { parity ^= bits & 1; bits >>= 1; }
+@@ -218,6 +218,9 @@ static void test_api(void)
+     CHECK(birriasdr_set_tuner_bandwidth(&dev,80000000)==0);
+     CHECK(birriasdr_get_tuner_bandwidth(&dev)==80000000);
+     CHECK(birriasdr_set_sample_rate(&dev,40000000)==BIRRIASDR_ERROR_UNSUPPORTED);
++    CHECK(birriasdr_set_tuner_bandwidth(&dev,60000000)==0);
++    CHECK(birriasdr_get_tuner_bandwidth(&dev)==60000000);
++    CHECK(birriasdr_set_tuner_bandwidth(&dev,80000000)==0);
+     CHECK(birriasdr_set_tuner_bandwidth(&dev,20000000)==BIRRIASDR_ERROR_UNSUPPORTED);
+     CHECK(birriasdr_get_tuner_bandwidth(&dev)==80000000);
+     CHECK(birriasdr_set_tuner_bandwidth(&dev,40000000)==0);
+diff --git a/tests/test_filter.c b/tests/test_filter.c
+index e30f7e8..5613876 100644
+--- a/tests/test_filter.c
++++ b/tests/test_filter.c
+@@ -129,6 +129,12 @@ int main(void)
+     CHECK(model.value[2]==0xa2abcdef && model.value[3]==0xd2765432);
+     CHECK(mt_restore_filter(&dev)==0);
+     CHECK(!memcmp(model.value,baseline,sizeof(baseline)));
++    dev.bandwidth=60000000; /* 40 MHz analog filter, 80 MHz digital filter */
++    CHECK(mt_configure_filter(&dev)==0);
++    CHECK(model.value[0]==0x6a123456 && model.value[1]==0x57654321);
++    CHECK(model.value[2]==0xa2abcdef && model.value[3]==0xd2765432);
++    CHECK(mt_restore_filter(&dev)==0);
++    CHECK(!memcmp(model.value,baseline,sizeof(baseline)));
+     puts("Filter configuration, preservation, rollback and readback tests passed");
+     return 0;
+ }

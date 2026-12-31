@@ -208,7 +208,12 @@ impl Driver for Native {
             let setup = || {
                 self.check((self.api.set_sample_rate)(dev, self.rate))?;
                 if wide {
-                    self.check((self.api.set_tuner_bandwidth)(dev, self.rate))?;
+                    // 60 MHz keeps strong signals outside a 45 MHz step from folding back into it as
+                    // ghosts (about 26 dB down instead of 12). Older drivers only know 80 MHz.
+                    if (self.api.set_tuner_bandwidth)(dev, 60_000_000) != 0 {
+                        log!("this driver has no 60 MHz filter: strong signals can show a ghost 80 MHz away");
+                        self.check((self.api.set_tuner_bandwidth)(dev, self.rate))?;
+                    }
                 }
                 self.check((self.api.set_tuner_gain_mode)(dev, 1))?;
                 self.check((self.api.set_gain_codes)(dev, &gain))?;

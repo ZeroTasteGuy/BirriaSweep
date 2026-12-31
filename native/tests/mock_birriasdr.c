@@ -35,7 +35,7 @@ int birriasdr_close(birriasdr_dev_t *d)
     printf("mock: close\n"); fflush(stdout); return 0;
 }
 int birriasdr_set_sample_rate(birriasdr_dev_t *d, uint32_t r) { d->rate = r; return 0; }
-int birriasdr_set_tuner_bandwidth(birriasdr_dev_t *d, uint32_t b) { return b == d->rate ? 0 : -1; }
+int birriasdr_set_tuner_bandwidth(birriasdr_dev_t *d, uint32_t b) { return b == d->rate || (b == 60000000 && d->rate == 80000000) ? 0 : -1; }
 int birriasdr_set_tuner_gain_mode(birriasdr_dev_t *d, int manual) { (void)d; return manual == 1 ? 0 : -1; }
 int birriasdr_set_gain_codes(birriasdr_dev_t *d, const struct birriasdr_gain *g)
 { if (atomic_load(&d->sweeping) || atomic_load(&d->dying)) return BIRRIASDR_ERROR_BUSY;

@@ -57,6 +57,9 @@ For the USB reader to get real-time priority, run as root or allow `rtprio` in `
 The picture differs from the Python bridge's in three intended ways; everything else is the same to
 0.01 dB (`tests/compare_with_python.py`).
 
+**Ghosts at 80 MS/s.** Each step uses the middle 45 MHz behind a 60 MHz filter setting. With 70 MHz
+steps, a Wi-Fi beacon also appeared 80 MHz away, only 12 dB weaker; now it is about 26 dB weaker.
+
 **Filter shape.** The Python bridge learns the receive filter's shape as
 the median over 24 steps. When signals fill half of the steps at the same place (a few steps, or
 several video transmitters), it learns the signals and then subtracts them: in a simulation with all

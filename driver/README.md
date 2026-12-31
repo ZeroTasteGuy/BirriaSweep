@@ -56,6 +56,14 @@ step with periodic signals such as Wi-Fi beacons.
 Gain and frequency changes return BUSY during a sweep: stop, change, start again. At 80 MS/s,
 start the sweep soon after the stream, because retuning from the PC can overrun it.
 
+`birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
+the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both
+filters wide, a signal just outside a step shows up as a ghost 80 MHz away, only 12 dB weaker.
+
+Some packets arrive shifted by exactly 2 samples against their neighbours, with this patch and
+without it. A spectrum inside one packet (2048 samples) is not affected; a demodulator that runs
+across packets has to tolerate the phase step.
+
 ## Building the firmware without a toolchain
 
 `python driver/tools/nds32asm.py firmware/iq_stream.S src/chips/mt7921_image.h` assembles the

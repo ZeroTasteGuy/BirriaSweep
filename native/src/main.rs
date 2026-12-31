@@ -135,7 +135,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--allow-origin" => a.origins.push(number(v, &name)?),
             "--rate" => match number(v, &name)? {
                 40 => {}
-                80 => (a.config.rate, a.config.span_hz) = (80_000_000, 70_000_000),
+                // The middle 45 MHz only: beyond that, neighbours fold back into the step as ghosts.
+                80 => (a.config.rate, a.config.span_hz) = (80_000_000, 45_000_000),
                 _ => return Err("--rate is 40 or 80".into()),
             },
             "--capture" => a.config.capture = (number::<usize>(v, &name)? / 2048 * 2048).clamp(2048, 32768),
