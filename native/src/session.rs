@@ -49,9 +49,10 @@ impl Config {
 
 /// When this computer retunes, the sample clock can't see the delay that every delivery has, so
 /// the margin covers that as well as the settling (measure both with --probe-settle). Transfers are
-/// four times as large at 80 MS/s.
+/// four times as large at 80 MS/s, where the last disturbed samples on the real stick came 850 us after
+/// the retune.
 fn host_settle_us(rate: u32) -> u32 {
-    if rate == 80_000_000 { 350 } else { 250 }
+    if rate == 80_000_000 { 950 } else { 250 }
 }
 /// When the stick retunes, it knows the sample: 400 samples were enough on the real one. The
 /// driver takes 256 to 32768.

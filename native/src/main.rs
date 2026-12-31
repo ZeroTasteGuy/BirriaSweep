@@ -38,7 +38,7 @@ BirriaSweep bridge: an MT7921AU Wi-Fi stick as a spectrum analyser in the browse
   --allow-origin URL     also accept a page hosted at this origin, e.g. https://example.github.io
   --rate 40|80           MS/s; 80 is experimental (45 MHz per sweep step) and can overrun
   --capture N            samples per sweep step, multiple of 2048 (default 16384; fewer = noisier)
-  --settle-us N          microseconds discarded after each retune (default 250, at 80 MS/s 350, or 400
+  --settle-us N          microseconds discarded after each retune (default 250, at 80 MS/s 950, or 400
                          samples when the stick times the sweep); measure with --probe-settle
   --scheduler MODE       auto: the stick times the sweep itself if its driver can; host; stick
   --batch N              samples per native callback, multiple of 2048 (default 2048)

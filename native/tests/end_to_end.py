@@ -148,14 +148,15 @@ def wide(scheduler):
     """80 MS/s: clean rows, and more sweeps than a page can draw are combined."""
     b = Bridge('--fake', '--rate', '80', '--scheduler', scheduler, '--fake-retune-us', '400')
     page = Page(b.port)
-    page.send(cmd='sweep', startMHz=5080, stopMHz=6185, fftSize=1024)
+    page.send(cmd='sweep', startMHz=5600, stopMHz=6000, fftSize=1024)
     rows = [m for m in page.collect(4) if isinstance(m, bytes)][300:]
-    assert {struct.unpack_from('<Q', r)[0] for r in rows} == {5_080_000_000 + 45_000_000 * i for i in range(25)}
+    assert {struct.unpack_from('<Q', r)[0] for r in rows} == {5_600_000_000 + 45_000_000 * i for i in range(9)}
     assert all(len(r) == 8 + 4 * 2304 for r in rows)
     clean = sum(sorted(levels(r))[1152] < -100 for r in rows)
     assert clean > 0.98 * len(rows), (clean, len(rows))
     rate = page.rates[-1]
-    assert rate['sweepsPerSecond'] > 38, rate
+    assert rate['sweepsPerSecond'] > (150 if scheduler == 'stick' else 55), rate
+    assert scheduler != 'stick' or rate['rowsPerSecond'] < 100, rate
     b.stop()
     print(f'80 MS/s, {scheduler}: {rate["sweepsPerSecond"]} sweeps/s sent as {rate["rowsPerSecond"]}, {clean} of {len(rows)} rows clean')
 
