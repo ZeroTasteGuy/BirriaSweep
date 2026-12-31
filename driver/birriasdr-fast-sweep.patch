@@ -1997,21 +1997,27 @@ index 2680b67..a7d160e 100644
          dev->stats.reset_error = dev->backend->reset(dev);
          dev->touched = dev->stats.reset_error != 0;
 diff --git a/src/usb.c b/src/usb.c
-index adae077..2d794e0 100644
+index adae077..2de2068 100644
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -64,7 +64,9 @@ int bs_usb_error(int error)
+@@ -64,8 +64,14 @@ int bs_usb_error(int error)
  int bs_control(birriasdr_dev_t *dev, uint8_t type, uint8_t request,
                 uint16_t value, uint16_t index, uint8_t *data, uint16_t length)
  {
 -    int result = libusb_control_transfer(dev->handle, type, request, value, index,
+-                                         data, length, 1000);
++    /* During a stream an answer takes well under a millisecond. When the stick stops
++     * answering, a retune, its rollback, the end of the pause and STOP each run into this
++     * limit before the stream ends: 1 s each left the caller without samples for 4 s. */
++    unsigned timeout_ms = dev->stats.stage == BIRRIASDR_STAGE_STREAM ? 250 : 1000;
 +    int result;
 +    bs_pace_control(dev);
 +    result = libusb_control_transfer(dev->handle, type, request, value, index,
-                                          data, length, 1000);
++                                         data, length, timeout_ms);
      if (result < 0 && getenv("BIRRIASDR_TRACE_USB"))
          fprintf(stderr, "USB control failed: type=%02x request=%02x value=%04x index=%04x length=%u libusb=%d\n",
-@@ -103,6 +105,53 @@ static int usb_write32(void *context, enum bs_space space, uint32_t address, uin
+                 type, request, value, index, length, result);
+@@ -103,6 +109,53 @@ static int usb_write32(void *context, enum bs_space space, uint32_t address, uin
                         (uint16_t)address, bytes, sizeof(bytes));
  }
  
@@ -2243,10 +2249,19 @@ index e30f7e8..5613876 100644
      return 0;
  }
 diff --git a/tests/test_usb_recovery.c b/tests/test_usb_recovery.c
-index 0be0027..ac916bd 100644
+index 0be0027..c0f2d85 100644
 --- a/tests/test_usb_recovery.c
 +++ b/tests/test_usb_recovery.c
-@@ -54,8 +54,37 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *handle, unsigned char
+@@ -15,7 +15,7 @@
+ #define CHECK(t) do { if (!(t)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #t); exit(1); } } while (0)
+ struct response { int result, length; };
+ static struct {
+-    unsigned reads, resets;
++    unsigned reads, resets, control_timeout;
+     bool flood;
+     int reset_error;
+     struct response replies[8];
+@@ -54,8 +54,40 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *handle, unsigned char
      return reply.result;
  }
  
@@ -2254,7 +2269,8 @@ index 0be0027..ac916bd 100644
 +                                       uint16_t value, uint16_t index, unsigned char *data,
 +                                       uint16_t length, unsigned timeout)
 +{
-+    (void)handle; (void)type; (void)request; (void)value; (void)index; (void)data; (void)timeout;
++    (void)handle; (void)type; (void)request; (void)value; (void)index; (void)data;
++    model.control_timeout = timeout;
 +    return length;
 +}
 +
@@ -2273,8 +2289,10 @@ index 0be0027..ac916bd 100644
 +    birriasdr_dev_t dev = {0};
 +    dev.stats.stage = BIRRIASDR_STAGE_RF;
 +    CHECK(milliseconds(&dev, 3000) < 200);      /* start-up is not slowed */
++    CHECK(model.control_timeout == 1000);
 +    dev.stats.stage = BIRRIASDR_STAGE_STREAM;
 +    CHECK(milliseconds(&dev, 200) < 100);       /* neither is loading one sweep */
++    CHECK(model.control_timeout == 250);        /* a stick that hangs is noticed soon */
 +    CHECK(milliseconds(&dev, 1000) >= 850);     /* a flood is held to 1000 a second */
 +}
 +

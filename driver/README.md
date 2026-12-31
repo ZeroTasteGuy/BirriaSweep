@@ -78,6 +78,9 @@ opened. The limit is a margin, not a measured threshold. With it, a stick ran fo
 at 65 sweeps/s over 5080-6185 MHz without a loss.
 It slows down PC-timed sweeps (40 MS/s, 5600-6000 MHz: about 34 to 39 a second instead of 60); sweeps timed by the stick hardly use control transfers.
 
+During a stream a control transfer that gets no answer is given up after 250 ms instead of 1 s. A
+retune that the stick never answered had cost 4 s without samples, four transfers of 1 s each.
+
 `birriasdr_set_tuner_bandwidth(dev, 60000000)` at 80 MS/s puts the 40 MHz analog filter in front of
 the 80 MHz digital one. Use it with the middle 45 MHz of each step: with 70 MHz steps and both
 filters wide, a signal just outside a step shows up as a ghost 80 MHz away, only 12 dB weaker.
